@@ -1,4 +1,4 @@
-# SKULLPT - v1.20
+# SKULLPT - v1.21
 
 A standalone design & asset workshop. Plain language in, real files out:
 detailed UI components, websites, graphics, characters, and small 3D scenes,
@@ -675,8 +675,13 @@ bowl, crease presses a line, smooth relaxes vertices toward their
 neighbours, and detail adds deterministic surface displacement.
 Sculpt workers take different tools and places at the same time,
 write only their own vertex deltas, and one merge worker applies
-them in description order. No sculpt settings means no sculpting is
-invented. There is no brush window yet.
+them in description order. Each worker lands the exact subdivided
+clay it measured and one file per finished stroke before reporting
+that stroke done, so **Live work** bends the real clay as strokes
+finish. It never shows an active stroke as finished, recomputes a
+brush in the window, or animates between worker results. Reopening
+shows the same recorded clay. No sculpt settings means no sculpting
+is invented. There is no brush window yet.
 
 Cameras carry `lens_mm`, focus, clip, shift, and `turntable_views`.
 A `lighting` block carries exposure, world, fog, and named key,

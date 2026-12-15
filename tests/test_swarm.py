@@ -20,7 +20,8 @@ from pathlib import Path
 from unittest import mock
 
 from skullpt import bench as bench_mod
-from skullpt import blender_export, governor, live_work, sculpt as sculpt_mod
+from skullpt import (blender_export, governor, live_sculpt, live_work,
+                     sculpt as sculpt_mod)
 from skullpt import description as desc_mod
 from skullpt.expand import expand_parts
 from skullpt import statue_stages as statue_mod
@@ -158,7 +159,12 @@ class FakeBlender:
                 "collision": ["collision_collision.glb",
                               "collision.stats.json"],
                 "export": [f"{lane}.glb", f"{lane}.stats.json"],
-                "sculpt": [f"{lane}.sculpt.json", f"{lane}.stats.json"],
+                "sculpt": ([f"{lane}.sculpt.json", f"{lane}.stats.json"]
+                           + [live_sculpt.base_filename(part["id"])
+                              for part in payload["parts"]]
+                           + [live_sculpt.stroke_filename(
+                               stroke["part_id"], stroke["index"])
+                              for stroke in payload["sculpt_strokes"]]),
                 "scene_work": [f"{lane}.scene.json",
                                f"{lane}.stats.json"],
                 "scene_apply": [f"{lane}.blend", f"{lane}.scene.json",
@@ -167,6 +173,7 @@ class FakeBlender:
             if (lane, attempt) in self.partial_attempts:
                 outputs = outputs[:1]
             for name in outputs:
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
                 if name.endswith(".stats.json"):
                     (folder / name).write_text(json.dumps({
                         "parts": {}, "total_tris": 1, "mode": mode,
@@ -834,6 +841,17 @@ class WindowSwarmTests(unittest.TestCase):
 
         with_labels = painted_pixels()
         self.assertGreater(with_labels, 0)
+        pills = list(window._viewport._live_pill_rects)
+        self.assertTrue(pills)
+        for text, rect in pills:
+            self.assertLessEqual(len(text.split()), 2, text)
+            self.assertNotIn("block", text)  # no part names in pills
+            self.assertLessEqual(rect.height(), 18)
+            self.assertLess(rect.width(), 110)
+        for i, (_t, rect) in enumerate(pills):
+            for _t2, other in pills[i + 1:]:
+                self.assertTrue(rect.intersected(other).isEmpty(),
+                                (rect, other))
         window._labels_btn.click()
         self.assertFalse(window._viewport.live_labels_visible)
         self.assertEqual(window._labels_btn.text(), "Show worker labels")

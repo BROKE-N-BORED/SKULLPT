@@ -44,6 +44,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import blender_domains as domains_mod
+from . import live_sculpt
 from . import live_work
 from . import materials as materials_mod
 from . import sculpt as sculpt_mod
@@ -2544,16 +2545,42 @@ def _record_material(part, mat, displaced):
 __SCULPT_SOURCE__
 
 def _subdivide_clay(part, obj):
+    # Clay must be a smooth surface, not a subdivided facet grid.
+    # SIMPLE subdivision only splits each flat face into smaller
+    # flat faces, so a 24-segment body kept its blocky silhouette
+    # and facet bands however dense it got.  Round forms therefore
+    # take Catmull-Clark - the real limit surface a sculptor works
+    # on - and are scaled back to the authored bounds afterwards,
+    # because Catmull-Clark pulls a coarse primitive a few percent
+    # inside its size and the Description File's size is the truth.
+    # Mechanical forms (box, extrude, profile, wedge, shard) keep
+    # SIMPLE, so their edges stay edges under the brush.
     levels = int(part.get("sculpt_resolution", 3))
     if levels:
+        round_clay = part.get("shape") in (
+            "sphere", "cylinder", "lathe", "tube", "swirl")
+        def _bounds():
+            rows = [tuple(v.co) for v in obj.data.vertices]
+            return ([min(r[i] for r in rows) for i in range(3)],
+                    [max(r[i] for r in rows) for i in range(3)])
+        before = _bounds() if round_clay else None
         subdiv = obj.modifiers.new("clay", "SUBSURF")
-        subdiv.subdivision_type = "SIMPLE"
+        subdiv.subdivision_type = (
+            "CATMULL_CLARK" if round_clay else "SIMPLE")
         subdiv.levels = levels
         subdiv.render_levels = levels
         bpy.ops.object.select_all(action="DESELECT")
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
         bpy.ops.object.modifier_apply(modifier=subdiv.name)
+        if before is not None:
+            lo, hi = _bounds()
+            for v in obj.data.vertices:
+                for i in range(3):
+                    span = hi[i] - lo[i]
+                    if span > 1e-9:
+                        v.co[i] = (before[0][i] + (v.co[i] - lo[i])
+                                   * (before[1][i] - before[0][i]) / span)
     for poly in obj.data.polygons:
         poly.use_smooth = True
     obj.data.update()
@@ -2574,6 +2601,53 @@ def _clay_arrays(obj):
         neighbours[a].append(b)
         neighbours[b].append(a)
     return vertices, normals, neighbours
+
+def _live_sculpt_key(part_id):
+    import hashlib
+    return hashlib.sha256(str(part_id).encode("utf-8")).hexdigest()
+
+def _write_live_json(path, row):
+    # Atomic in this worker's own folder: the window can poll at any
+    # moment and sees either no artifact or the whole artifact,
+    # never half a stroke.
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp-" + str(os.getpid())
+    with open(tmp, "w") as fh:
+        json.dump(row, fh, separators=(",", ":"))
+        fh.write("\n")
+        fh.flush()
+    os.replace(tmp, path)
+
+def _land_sculpt_base(part, obj, vertices):
+    # The exact subdivided clay this worker measured, in Blender's
+    # vertex order. The viewport tessellation has different
+    # numbering, so deltas alone could never be shown honestly.
+    import hashlib
+    payload = {
+        "vertices_m": [list(vertex) for vertex in vertices],
+        "faces": [list(poly.vertices) for poly in obj.data.polygons],
+    }
+    digest = hashlib.sha256(json.dumps(
+        payload, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")).hexdigest()
+    row = dict(payload)
+    row.update({"schema": 1, "kind": "sculpt_base",
+                "part_id": part["id"], "base_sha256": digest,
+                "shape": part.get("shape", "")})
+    _write_live_json(os.path.join(
+        OUT, "live-sculpt",
+        "base-" + _live_sculpt_key(part["id"]) + ".json"), row)
+    return digest
+
+def _land_sculpt_stroke(task, record, digest):
+    row = dict(record)
+    row.update({"schema": 1, "kind": "sculpt_stroke",
+                "task_id": task, "lane": D["slug"],
+                "base_sha256": digest})
+    _write_live_json(os.path.join(
+        OUT, "live-sculpt",
+        "stroke-%s-%s.json" % (_live_sculpt_key(record["part_id"]),
+                                record["index"])), row)
 
 def _apply_sculpt_deltas(obj, total):
     inverse = obj.matrix_world.to_3x3().inverted()
@@ -2668,25 +2742,34 @@ for part in (D["parts"] if MODE in ("full", "geometry") else []):
 
 if MODE == "sculpt":
     _arrays = {}
+    _base_digests = {}
     for part in D["parts"]:
         obj = bpy.data.objects.get(part["id"])
         if obj is None or obj.type != "MESH":
             raise RuntimeError("worker scene has no mesh for " + part["id"])
         _subdivide_clay(part, obj)
         _arrays[part["id"]] = _clay_arrays(obj)
+        _base_digests[part["id"]] = _land_sculpt_base(
+            part, obj, _arrays[part["id"]][0])
     _records = []
     for _stroke in D.get("sculpt_strokes") or []:
         _task = "sculpt:%s:%s" % (_stroke["part_id"], _stroke["index"])
         _ds_event("task_started", _task, phase=_stroke["stroke"]["tool"])
         _deltas = sculpt_delta(*_arrays[_stroke["part_id"]],
                                _stroke["stroke"])
-        _records.append({
+        _record = {
             "part_id": _stroke["part_id"], "index": _stroke["index"],
             "tool": _stroke["stroke"]["tool"],
-            "deltas": {str(i): d for i, d in sorted(_deltas.items())}})
+            "deltas": {str(i): d for i, d in sorted(_deltas.items())}}
+        _records.append(_record)
+        # The delta lands before completion is reported. The live
+        # window gates on both, so an in-progress stroke is never
+        # shown as finished and a finished one is ready at once.
+        _land_sculpt_stroke(
+            _task, _record, _base_digests[_stroke["part_id"]])
         _ds_event("task_completed", _task)
-    with open(os.path.join(OUT, D["slug"] + ".sculpt.json"), "w") as fh:
-        json.dump({"strokes": _records}, fh, indent=2)
+    _write_live_json(os.path.join(OUT, D["slug"] + ".sculpt.json"),
+                     {"strokes": _records})
 
 if MODE == "sculpt_merge":
     _strokes = []
@@ -3507,7 +3590,16 @@ class _BlenderStream:
 def _worker_outputs(group: dict) -> list[str]:
     lane, mode = group["lane"], group["mode"]
     if mode == "sculpt":
-        return [f"{lane}.sculpt.json", f"{lane}.stats.json"]
+        # The merge file, plus the exact clay base and per-stroke
+        # delta artifacts the live viewport reads. Naming them here
+        # makes a worker retry clear its old live clay first and
+        # keeps a worker from succeeding with preview files missing.
+        return ([f"{lane}.sculpt.json", f"{lane}.stats.json"]
+                + [live_sculpt.base_filename(part["id"])
+                   for part in group["parts"]]
+                + [live_sculpt.stroke_filename(
+                    stroke["part_id"], stroke["index"])
+                   for stroke in group["sculpt_strokes"]])
     if mode == "scene_work":
         return [f"{lane}.scene.json", f"{lane}.stats.json"]
     if mode == "scene_apply":

@@ -4136,7 +4136,10 @@ judge.</p>
 <b>sculpt</b> with pull, push, carve, crease, smooth, and detail
 brushes in scene centimetres. Sculpt workers take different tools
 and places of one body at the same time and one merge worker applies
-their vertex changes in order. No sculpt settings means no sculpting
+their vertex changes in order. Finished strokes bend the clay in
+Live work as their worker files land. A stroke still being worked
+on is not shown as finished, and the window does not animate or
+recompute brush strokes. No sculpt settings means no sculpting
 is invented. There is no brush window yet.</p>
 <h3>Pictures</h3>
 <p>Type "picture of a wooden sign" in the chat to generate reference

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from . import bench as bench_mod
+from . import live_sculpt
 from . import live_work
 from . import statue_stages as statue_mod
 from .jobs import Job
@@ -56,6 +57,7 @@ class StatueStagesWindow(_GeometryWindow):
         self._live_auto_key = None
         self._live_poll_signature = None
         self._live_active_ids: tuple[str, ...] = ()
+        self._live_sculpt_cache = live_sculpt.LiveSculptCache()
         self._stage_buttons: dict[str, QtWidgets.QPushButton] = {}
         self._assignment_combos: dict[str, QtWidgets.QComboBox] = {}
         self.setWindowTitle("SKULLPT - Statue Stages")
@@ -167,9 +169,10 @@ class StatueStagesWindow(_GeometryWindow):
         self._labels_btn.clicked.connect(self._toggle_worker_labels)
         live_layout.addWidget(self._labels_btn)
         self._live_note = QtWidgets.QLabel(
-            "Live preview from real backend events. Drag to orbit, "
-            "right drag to pan, scroll to zoom. The final render is "
-            "the judgement snapshot.")
+            "Live preview from real backend events. Finished sculpt "
+            "strokes bend the clay here as their worker files land. "
+            "Drag to orbit, right drag to pan, scroll to zoom. The "
+            "final render is the judgement snapshot.")
         self._live_note.setObjectName("small")
         self._live_note.setWordWrap(True)
         live_layout.addWidget(self._live_note)
@@ -519,6 +522,7 @@ class StatueStagesWindow(_GeometryWindow):
         self._live_attempt_key = None
         self._live_auto_key = None
         self._live_active_ids = ()
+        self._live_sculpt_cache.clear()
         self._viewport.set_scene(None)
         self._viewport.set_live_work(set(), [])
         self._activity.clear()
@@ -562,8 +566,11 @@ class StatueStagesWindow(_GeometryWindow):
             self._live_events = []
             self._live_state = None
             self._live_active_ids = ()
+            self._live_sculpt_cache.clear()
+            self._viewport.set_live_sculpt_meshes({})
         if not attempt:
             self._live_state = None
+            self._viewport.set_live_sculpt_meshes({})
             self._viewport.set_live_work(set(), [])
             self._activity.clear()
             self._activity_summary.setText(
@@ -590,6 +597,7 @@ class StatueStagesWindow(_GeometryWindow):
             self._live_state = (live_work.reconstruct(self._live_events)
                                 if self._live_events else None)
             if self._live_state is None:
+                self._viewport.set_live_sculpt_meshes({})
                 self._viewport.set_live_work(set(), [])
                 self._activity.clear()
                 self._activity_summary.setText(
@@ -600,6 +608,16 @@ class StatueStagesWindow(_GeometryWindow):
                     set(self._live_state["built_parts"]),
                     self._live_state["markers"])
                 self._render_activity()
+        if self._live_state is not None and (
+                changed or self._live_sculpt_cache.problems):
+            # Workers land a stroke before reporting it done, so an
+            # event change is the normal signal.  Missing or damaged
+            # clay is retried on later polls; unchanged work does
+            # not stat every artifact twenty times a second.
+            attempt_dir = job.dir / str(attempt.get("folder") or "")
+            self._viewport.set_live_sculpt_meshes(
+                self._live_sculpt_cache.meshes(
+                    attempt_dir, self._live_state))
         self._update_activity_summary()
 
         snapshot = attempt.get("snapshot")
@@ -719,6 +737,10 @@ class StatueStagesWindow(_GeometryWindow):
             text += "\nWaiting for the next backend task."
         elif state.get("stage_detail"):
             text += f"\n{state['stage_detail']}"
+        if self._live_sculpt_cache.problems:
+            text += ("\nSome finished sculpting could not be shown "
+                     "live because its worker file is missing or "
+                     "damaged.")
         if self._activity_summary.text() != text:
             self._activity_summary.setText(text)
 

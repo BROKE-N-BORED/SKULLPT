@@ -137,6 +137,79 @@ def lane_label(lane: str | None) -> str:
     return f"{LANES[role]['label']} {words}".strip()
 
 
+# What a worker pill may say: one or two plain words, never the part,
+# place, duplicate number, or whole job. That full detail stays in
+# Activity. Keys are lane roles, task kinds, and scene domains.
+PILL_LABELS = {
+    "skullpt": "SKULLPT", "main": "Coordinator",
+    "blender_geometry": "Geometry", "geometry": "Geometry",
+    "blender_render": "Render", "skullpt_checks": "Checks",
+    "form": "Form", "detail": "Detail", "effects": "Effects",
+    "presentation": "Display", "sculpt": "Sculpting",
+    "bevel": "Bevel", "color": "Color", "materials": "Materials",
+    "material": "Materials", "textures": "Textures",
+    "texture": "Textures", "cuts": "Cuts", "lighting": "Lighting",
+    "camera": "Camera", "cameras": "Camera", "mesh": "Mesh",
+    "collision": "Collision", "assembly": "Assembly",
+    "measure": "Measure", "lod": "LOD", "lod1": "LOD 1",
+    "lod2": "LOD 2", "model-export": "Export", "export": "Export",
+    "render": "Render", "physics": "Physics", "checks": "Checks",
+    "game-ready": "Game ready", "modifiers": "Modifiers",
+    "uvs": "UVs", "wiring": "Wiring",
+    "geometry-nodes": "Geo nodes", "animation": "Animation",
+    "rigging": "Rigging", "constraints": "Constraints",
+    "drivers": "Drivers", "shape-keys": "Shape keys",
+    "particles": "Particles", "compositing": "Compositing",
+    "color-management": "Color mgmt", "critic": "Critic",
+    "library": "Library", "environment": "Lighting",
+    "scene": "Settings", "part": "Form",
+}
+_SCULPT_TOOLS = ("pull", "push", "carve", "crease", "smooth", "detail")
+_PHASE_PILLS = {
+    "sculpt merge": "Clay merge", "boolean cuts": "Cuts",
+    "merging worker scenes": "Assembly", "scene settings": "Settings",
+    "rendering": "Render", "material": "Materials",
+}
+
+
+def pill_label(row: dict) -> str:
+    """The short pill for one active task, from its real identity.
+
+    A sculpt worker names its tool (Pull, Crease), whether the tool
+    arrives as the task phase or inside its lane before Blender has
+    reported a phase. Every other worker names its setting. Unknown
+    future work still gets at most two words, so a new lane can
+    never bring the long bars back.
+    """
+    lane = str(row.get("lane") or "")
+    phase = str(row.get("phase") or "").strip().lower()
+    if phase in _SCULPT_TOOLS:
+        return phase.capitalize()
+    if phase in _PHASE_PILLS:
+        return _PHASE_PILLS[phase]
+    if lane.startswith("sculpt-merge"):
+        return "Clay merge"
+    if lane.startswith("sculpt-"):
+        tool = lane.split("-", 2)[1]
+        if tool in _SCULPT_TOOLS:
+            return tool.capitalize()
+    if phase in PILL_LABELS and phase != "geometry":
+        # Geometry is the phase of every part task; its lane says
+        # the plainer stage word (Form, Detail, Effects, Display).
+        return PILL_LABELS[phase]
+    for key in (row.get("kind"), _lane_role(lane),
+                row.get("coordinator"), coordinator_for_lane(lane)):
+        if str(key or "") in PILL_LABELS:
+            # A geometry part task keeps its stage word (Detail,
+            # Effects, Display) from the lane, not generic Form.
+            if key == "part" and _lane_role(lane) in PILL_LABELS:
+                continue
+            return PILL_LABELS[str(key)]
+    words = lane.replace("-", " ").replace("_", " ").split()
+    words = [w for w in words if not w.isdigit()][:2]
+    return " ".join(words).capitalize() if words else "Worker"
+
+
 def lane_color(lane: str | None) -> str:
     lane = str(lane or "")
     if lane in LANES:
@@ -304,6 +377,7 @@ def reconstruct(events: list[dict]) -> dict:
                 "part_id": row.get("part_id"),
                 "lane": row["lane"],
                 "worker": lane_label(row["lane"]),
+                "pill": pill_label(row),
                 "label": row["label"],
                 "phase": row.get("phase"),
                 "location_cm": list(row["location_cm"]),

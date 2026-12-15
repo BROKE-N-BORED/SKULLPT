@@ -125,6 +125,52 @@ class _Case(unittest.TestCase):
             return statue_mod.build_stage(job, self.ws, stage)
 
 
+class PillLabelTests(unittest.TestCase):
+    def test_pills_are_one_or_two_plain_words(self):
+        cases = [
+            # The exact long bar Joshua corrected, by phase and lane.
+            ({"lane": "sculpt-pull-form-4", "kind": "sculpt",
+              "phase": "pull", "part_id": "clay_body_3",
+              "label": "Sculpt pull on clay_body_3"}, "Pull"),
+            ({"lane": "sculpt-crease-form", "kind": "process"}, "Crease"),
+            ({"lane": "sculpt-merge-form-2", "kind": "sculpt"},
+             "Clay merge"),
+            ({"lane": "lighting-key-sun", "kind": "lighting"}, "Lighting"),
+            ({"lane": "camera-close-up-2", "kind": "camera"}, "Camera"),
+            ({"lane": "rigging-arm-bone-1", "kind": "rigging"}, "Rigging"),
+            ({"lane": "geometry-nodes-body-1",
+              "kind": "geometry-nodes"}, "Geo nodes"),
+            ({"lane": "detail-left-3", "kind": "part",
+              "phase": "geometry"}, "Detail"),
+            ({"lane": "presentation", "kind": "part",
+              "phase": "geometry"}, "Display"),
+            ({"lane": "render-front", "kind": "render",
+              "phase": "rendering"}, "Render"),
+            ({"lane": "brand-new-domain-thing-9"}, "Brand new"),
+        ]
+        for row, wanted in cases:
+            self.assertEqual(live_work.pill_label(row), wanted, row)
+            self.assertLessEqual(len(wanted.split()), 2)
+        for wanted in live_work.PILL_LABELS.values():
+            self.assertLessEqual(len(wanted.split()), 2, wanted)
+
+    def test_marker_keeps_full_detail_beside_the_short_pill(self):
+        path = Path(tempfile.mkdtemp()) / "events.jsonl"
+        recorder = live_work.EventRecorder(path, "j", "anatomy", 1)
+        task = live_work.task(
+            "sculpt:clay_body_3:4", "sculpt",
+            "Sculpt pull on clay_body_3", "sculpt-pull-form-4",
+            part_id="clay_body_3", location_cm=[1, 2, 3], spatial=True)
+        recorder.emit("stage_started")
+        recorder.queue_tasks([task])
+        recorder.emit("task_started", task_id=task["id"], phase="pull")
+        marker = live_work.reconstruct(
+            live_work.read_events(path))["markers"][0]
+        self.assertEqual(marker["pill"], "Pull")
+        self.assertEqual(marker["label"], "Sculpt pull on clay_body_3")
+        self.assertEqual(marker["worker"], "Sculpt pull form 4")
+
+
 class EventRecordTests(_Case):
     def test_schema_order_mapping_and_no_fake_marker(self):
         path = Path(self.tmp.name) / "events.jsonl"

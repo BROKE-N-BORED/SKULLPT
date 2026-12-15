@@ -1,5 +1,22 @@
 # SKULLPT — Changelog
 
+## v1.21 - 2026-12-15 - Smooth live clay
+
+The clay bends live now. Finished sculpt strokes land as the exact
+deltas the Blender workers measured, so Live work deforms the real
+clay incrementally while duplicate sculptors work in different
+places. Active strokes are never shown as finished, and there is
+no fake animation between results.
+
+Clay is smooth, not blocky facets: smooth vertex normals with a
+crease rule per shape, finer round forms, clay lighting, and real
+Catmull-Clark subdivision for round sculpt clay in Blender. Boxes
+and mechanical forms keep crisp edges, shards stay faceted.
+
+Worker pills are short and clean: one or two plain words (Pull,
+Lighting, Camera), placed clear of each other, full job detail in
+Activity. Labels can still be turned off while arrows stay.
+
 ## v1.20 - 2026-12-15 - Statue stages, clay sculpting, and the swarm
 
 ### One coordinator, setting coordinators, workers
@@ -35,11 +52,24 @@ filing are named host lanes because one may hold a live seat and the
 other moves the job's own state.
 
 Live work shows only real backend events. A coloured arrow marks a
-real active worker at its real place, and Hide worker labels turns
-the name pills off while the arrows stay. Activity shows the main
+real active worker at its real place, with a small pill saying one or
+two plain words (Pull, Lighting, Camera) placed clear of the other
+pills; the part and whole job stay in Activity, and Hide worker
+labels turns the pills off while the arrows stay. Activity shows the main
 coordinator, each setting coordinator, and its workers in plain
 words. You can orbit, pan, and zoom while work runs, and reopening
 shows the same recorded state.
+
+Clay looks like clay. The viewport shades smooth vertex normals
+with a crease rule per shape instead of one flat value per triangle,
+round forms are tessellated finer, and the lighting is a clay
+matcap's warm key, cool fill, and rim that stays with the camera
+while orbiting, with anti-aliasing on. In Blender, round sculpt
+clay is a real Catmull-Clark surface scaled back to the authored
+size, not flat facets split into smaller flat facets; boxes and
+other mechanical forms keep crisp edges, and shards stay faceted
+on purpose. The live preview still draws the worker's exact
+vertices - only the shading changed.
 
 ### Cameras, lighting, animation, rigging, wiring, and the rest
 
@@ -89,7 +119,13 @@ for how much clay there is to move. Sculpting subdivides the part
 and moves real mesh vertices. Duplicate sculpt workers take
 different tools and places of one body at the same time; each writes
 only its own vertex deltas, and one merge worker applies them in
-description order, so two workers never write one mesh. A job with
+description order, so two workers never write one mesh. Each worker
+also lands the exact subdivided clay it measured and one file per
+finished stroke before reporting that stroke done, so Live work
+bends the real clay incrementally as duplicate sculptors finish in
+different places. Active strokes are not shown as finished, and
+the window never recomputes a brush or animates between results.
+Reopening rebuilds the same clay from the attempt record. A job with
 no sculpt settings is never given invented sculpting. These are
 real deformation tools, not a promise of video-level artistry, and
 there is no brush window yet: strokes are written in the

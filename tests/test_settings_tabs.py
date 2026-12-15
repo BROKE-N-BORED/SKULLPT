@@ -520,7 +520,7 @@ class RenderPanelTabTests(_QtCase):
 class SettingsTabsPaperworkTests(unittest.TestCase):
     def test_settings_tabs_ship_in_v120(self):
         changelog = (ROOT / "CHANGELOG.md").read_text()
-        self.assertEqual(__version__, "1.20")
+        self.assertEqual(__version__, "1.21")
         self.assertIn("### Settings tabs", changelog)
         self.assertIn("### P2-14 parts physics", changelog)
         self.assertLess(changelog.index("## v1.20"),

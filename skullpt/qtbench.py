@@ -41,6 +41,8 @@ from . import governor
 from .blender_export import resolve_material
 from .expand import expand_parts
 from .jobs import Job
+from .live_work import pill_label as _pill_label
+from . import smooth_shading
 from .statue_geometry import custom_mesh
 from .viewer import scene_data, upsert_camera
 
@@ -94,7 +96,12 @@ def default_workspace() -> Path:
 
 # ------------------------------------------------------------------ geometry
 # Pure functions (no Qt): tessellate a description's parts into triangles,
-# in cm, z-up, mirroring blender_export's builders exactly.
+# in cm, z-up, following blender_export's builders.  Round forms are
+# tessellated finer here than Blender's base primitives (the same
+# analytic shape and bounds, more preview segments) and shaded with
+# smooth vertex normals, so clay reads as clay in the viewport, not
+# as a grid of blocky facets; sculpted parts get their real dense
+# Blender mesh from the live-clay artifacts instead.
 
 def hex_to_rgb(value: str) -> tuple[float, float, float]:
     value = value.lstrip("#")
@@ -143,7 +150,7 @@ def _box_tris(mn, sz) -> list:
     return tris
 
 
-def _cylinder_tris(mn, sz, segments: int = 24) -> list:
+def _cylinder_tris(mn, sz, segments: int = 48) -> list:
     cx, cy = mn[0] + sz[0] / 2, mn[1] + sz[1] / 2
     rx, ry = sz[0] / 2, sz[1] / 2
     z0, z1 = mn[2], mn[2] + sz[2]
@@ -164,7 +171,7 @@ def _cylinder_tris(mn, sz, segments: int = 24) -> list:
     return tris
 
 
-def _sphere_tris(mn, sz, segments: int = 24, rings: int = 12) -> list:
+def _sphere_tris(mn, sz, segments: int = 48, rings: int = 24) -> list:
     cx, cy, cz = mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2] + sz[2] / 2
     rx, ry, rz = sz[0] / 2, sz[1] / 2, sz[2] / 2
     pts = []
@@ -238,7 +245,7 @@ def _wedge_tris(mn, sz, flip_x=False) -> list:
     return _profile_tris(mn, sz, prof)
 
 
-def _lathe_tris(mn, sz, profile, segments: int = 20) -> list:
+def _lathe_tris(mn, sz, profile, segments: int = 48) -> list:
     cx, cy, z0 = mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2]
     prof = [(float(p[0]), float(p[1])) for p in profile]
     rings = len(prof)
@@ -266,7 +273,7 @@ def _lathe_tris(mn, sz, profile, segments: int = 20) -> list:
     return tris
 
 
-def _tube_tris(path, radius: float, segments: int = 10) -> list:
+def _tube_tris(path, radius: float, segments: int = 20) -> list:
     pts = [(float(p[0]), float(p[1]), float(p[2])) for p in path]
     n = len(pts)
 
@@ -348,6 +355,12 @@ def mesh_for_box(box: dict, src: dict, node_tris=None) -> dict:
     else:
         tris = _box_tris(mn, sz)
     color, _, _ = resolve_material(src)
+    # An imported GLB carries no authored shape rule; it takes the
+    # default smooth-by-angle.  Everything else shades by its shape:
+    # round clay continuous, mechanical edges crisp, shards faceted.
+    arrays = smooth_shading.arrays_for_triangles(
+        tris, smooth_shading.DEFAULT_ANGLE if node_tris
+        else smooth_shading.angle_for_shape(shape))
     xs = [v[0] for t in tris for v in t]
     ys = [v[1] for t in tris for v in t]
     zs = [v[2] for t in tris for v in t]
@@ -359,6 +372,7 @@ def mesh_for_box(box: dict, src: dict, node_tris=None) -> dict:
         "color": hex_to_rgb(color),
         "glass": src.get("material") == "glass",
         "glow": box.get("type") in ("lamp", "light", "lantern"),
+        **arrays,
     }
 
 
@@ -388,11 +402,11 @@ def _mannequin_mesh(character: dict) -> dict:
     for side in (-1, 1):
         tris += _cylinder_tris(
             [side * width * 0.14 - leg_w / 2, -leg_w / 2, 0.0],
-            [leg_w, leg_w, leg_h], segments=10)
+            [leg_w, leg_w, leg_h], segments=20)
     # Torso: one wider cylinder, hips to shoulders.
     tris += _cylinder_tris(
         [-width * 0.26, -depth * 0.32, leg_h],
-        [width * 0.52, depth * 0.64, torso_h], segments=14)
+        [width * 0.52, depth * 0.64, torso_h], segments=24)
     # Arms: two cylinders hanging at the sides, shoulder to mid-thigh.
     arm_w = width * 0.11
     arm_top = leg_h + torso_h
@@ -400,12 +414,12 @@ def _mannequin_mesh(character: dict) -> dict:
         tris += _cylinder_tris(
             [side * (width * 0.26 + arm_w / 2) - arm_w / 2, -arm_w / 2,
              leg_h * 0.45],
-            [arm_w, arm_w, arm_top - leg_h * 0.45], segments=8)
+            [arm_w, arm_w, arm_top - leg_h * 0.45], segments=16)
     # Head: a sphere on top, with a neck gap.
     head_z = leg_h + torso_h + neck
     tris += _sphere_tris(
         [-head_d / 2, -head_d / 2, head_z],
-        [head_d, head_d, head_d], segments=16, rings=10)
+        [head_d, head_d, head_d], segments=32, rings=16)
     xs = [v[0] for t in tris for v in t]
     ys = [v[1] for t in tris for v in t]
     zs = [v[2] for t in tris for v in t]
@@ -417,6 +431,8 @@ def _mannequin_mesh(character: dict) -> dict:
         "color": hex_to_rgb("#b8b0a0"),
         "glass": False,
         "glow": False,
+        **smooth_shading.arrays_for_triangles(
+            tris, smooth_shading.angle_for_shape("character")),
     }
 
 
@@ -687,7 +703,13 @@ if QT_AVAILABLE:
             # come only from active event-record tasks.
             self._visible_parts: set[str] | None = None
             self._live_markers: list[dict] = []
+            # Exact subdivided clay by part, built only from landed
+            # sculpt worker artifacts. Empty means the ordinary
+            # scene tessellation; this widget never recomputes a
+            # brush stroke or animates between worker results.
+            self._live_sculpt_meshes: dict[str, dict] = {}
             self._live_labels_visible = True
+            self._live_pill_rects: list = []
             self._press_pos: QtCore.QPoint | None = None
             self._last_pick_pos: QtCore.QPoint | None = None
             # Orbit camera: target + distance + azimuth/elevation (degrees).
@@ -725,6 +747,10 @@ if QT_AVAILABLE:
             return [dict(row) for row in self._live_markers]
 
         @property
+        def live_sculpt_meshes(self) -> dict[str, dict]:
+            return dict(self._live_sculpt_meshes)
+
+        @property
         def live_labels_visible(self) -> bool:
             return self._live_labels_visible
 
@@ -745,6 +771,24 @@ if QT_AVAILABLE:
             if visible != self._visible_parts or rows != self._live_markers:
                 self._visible_parts = visible
                 self._live_markers = rows
+                self.update()
+                self._marker_overlay.update()
+
+        def set_live_sculpt_meshes(self, meshes) -> None:
+            """Replace sculpted parts with landed worker clay.
+
+            Camera, visibility, arrows, and labels are untouched.
+            A repaint happens only when an accepted mesh version
+            changes, so the 50 ms event poll does not redraw a large
+            clay mesh just to learn that nothing new landed.
+            """
+            rows = dict(meshes or {})
+            before = {part: mesh.get("version")
+                      for part, mesh in self._live_sculpt_meshes.items()}
+            after = {part: mesh.get("version")
+                     for part, mesh in rows.items()}
+            if before != after:
+                self._live_sculpt_meshes = rows
                 self.update()
                 self._marker_overlay.update()
 
@@ -796,6 +840,7 @@ if QT_AVAILABLE:
             self._color_overrides = {}
             self._visible_parts = None
             self._live_markers = []
+            self._live_sculpt_meshes = {}
             self.frame()
             self.update()
 
@@ -870,19 +915,43 @@ if QT_AVAILABLE:
             self.update()
 
         # -- GL ----------------------------------------------------------
+        @staticmethod
+        def _apply_clay_lighting(gl) -> None:
+            """Matcap-like sculpt lighting: warm key, cool fill, rim.
+
+            One flat directional light over high ambient was half of
+            why clay read as blocky grey plastic - every facet took
+            one value and the form never turned.  Three lights with
+            a soft specular let a smooth surface roll from highlight
+            through midtone to a cool shadow side, the way Blender's
+            clay matcaps do.  Positions are set per frame in eye
+            space (see _paint_gl_scene), so the light stays with the
+            camera while orbiting, like a matcap, instead of the
+            model going dark when turned around.
+            """
+            gl.glEnable(0x0B71)  # GL_DEPTH_TEST
+            gl.glEnable(0x0B50)  # GL_LIGHTING
+            gl.glEnable(0x0B57)  # GL_COLOR_MATERIAL
+            gl.glEnable(0x809D)  # GL_MULTISAMPLE (the 4x surface)
+            gl.glLightModelfv(0x0B53, (0.17, 0.18, 0.20, 1.0))
+            gl.glLightModelf(0x0B52, 1.0)  # LIGHT_MODEL_TWO_SIDE
+            for light, diffuse, specular in (
+                    (0x4000, (0.92, 0.89, 0.83), (0.55, 0.54, 0.50)),
+                    (0x4001, (0.22, 0.27, 0.36), (0.05, 0.06, 0.08)),
+                    (0x4002, (0.38, 0.43, 0.52), (0.12, 0.13, 0.16))):
+                gl.glEnable(light)
+                gl.glLightfv(light, 0x1201, (*diffuse, 1.0))   # DIFFUSE
+                gl.glLightfv(light, 0x1202, (*specular, 1.0))  # SPECULAR
+                gl.glLightfv(light, 0x1200, (0.0, 0.0, 0.0, 1.0))
+            # A broad, weak clay sheen, not plastic gloss.
+            gl.glMaterialfv(0x0408, 0x1202, (0.20, 0.20, 0.21, 1.0))
+            gl.glMaterialf(0x0408, 0x1601, 26.0)  # SHININESS
+            gl.glClearColor(0.09, 0.09, 0.10, 1.0)
+
         def initializeGL(self) -> None:
             self._gl = QOpenGLFunctions_2_1()
             self._gl.initializeOpenGLFunctions()
-            gl = self._gl
-            gl.glEnable(0x0B71)  # GL_DEPTH_TEST
-            gl.glEnable(0x0B50)  # GL_LIGHTING
-            gl.glEnable(0x4000)  # GL_LIGHT0
-            gl.glEnable(0x0B57)  # GL_COLOR_MATERIAL
-            gl.glLightModelfv(0x0B53, (0.35, 0.35, 0.35, 1.0))  # MODEL_AMBIENT
-            gl.glLightModelf(0x0B52, 1.0)  # LIGHT_MODEL_TWO_SIDE
-            gl.glLightfv(0x4000, 0x1201, (0.9, 0.9, 0.9, 1.0))  # DIFFUSE
-            gl.glLightfv(0x4000, 0x1200, (0.15, 0.15, 0.15, 1.0))  # AMBIENT
-            gl.glClearColor(0.09, 0.09, 0.10, 1.0)
+            self._apply_clay_lighting(self._gl)
 
         def resizeGL(self, width: int, height: int) -> None:
             if self._gl is not None:
@@ -920,23 +989,20 @@ if QT_AVAILABLE:
             # QPainter cursor overlays change native GL state. Restore
             # the viewport state every frame instead of trusting the
             # state initializeGL left behind.
-            gl.glEnable(0x0B71)  # GL_DEPTH_TEST
-            gl.glEnable(0x0B50)  # GL_LIGHTING
-            gl.glEnable(0x4000)  # GL_LIGHT0
-            gl.glEnable(0x0B57)  # GL_COLOR_MATERIAL
-            gl.glLightModelfv(0x0B53, (0.35, 0.35, 0.35, 1.0))
-            gl.glLightModelf(0x0B52, 1.0)
-            gl.glLightfv(0x4000, 0x1201, (0.9, 0.9, 0.9, 1.0))
-            gl.glLightfv(0x4000, 0x1200, (0.15, 0.15, 0.15, 1.0))
-            gl.glClearColor(0.09, 0.09, 0.10, 1.0)
+            self._apply_clay_lighting(gl)
             gl.glClear(0x00004000 | 0x00000100)  # COLOR + DEPTH
             proj, view = self._matrices()
             gl.glMatrixMode(0x1701)  # PROJECTION
             gl.glLoadMatrixf(list(proj.data()))
             gl.glMatrixMode(0x1700)  # MODELVIEW
+            # Eye-space lights, matcap style: placed under identity
+            # before the view loads, so key/fill/rim keep their
+            # places on screen while the model orbits under them.
+            gl.glLoadIdentity()
+            gl.glLightfv(0x4000, 0x1203, (-0.55, 0.75, 0.85, 0.0))
+            gl.glLightfv(0x4001, 0x1203, (0.85, -0.15, 0.45, 0.0))
+            gl.glLightfv(0x4002, 0x1203, (0.35, 0.65, -1.0, 0.0))
             gl.glLoadMatrixf(list(view.data()))
-            # Directional light from upper-left-front, in eye space.
-            gl.glLightfv(0x4000, 0x1203, (-0.5, 0.7, 1.0, 0.0))  # POSITION
             self._draw_grid(gl)
             if self._scene:
                 self._draw_meshes(gl, self._scene["meshes"])
@@ -973,6 +1039,26 @@ if QT_AVAILABLE:
             gl.glEnd()
             gl.glEnable(0x0B50)
 
+        @staticmethod
+        def _draw_indexed_clay(gl, mesh) -> None:
+            """One indexed draw for subdivided clay.
+
+            The byte arrays stay retained on the mesh between frames.
+            Sending every subdivided corner through Python immediate
+            mode would make orbit crawl on an 8 GB PC; this reuses
+            the exact arrays built when a worker delta landed.
+            """
+            gl.glEnableClientState(0x8074)  # VERTEX_ARRAY
+            gl.glEnableClientState(0x8075)  # NORMAL_ARRAY
+            try:
+                gl.glVertexPointer(3, 0x1406, 0, mesh["vertex_bytes"])
+                gl.glNormalPointer(0x1406, 0, mesh["normal_bytes"])
+                gl.glDrawElements(0x0004, mesh["index_count"],
+                                  0x1405, mesh["index_bytes"])
+            finally:
+                gl.glDisableClientState(0x8074)
+                gl.glDisableClientState(0x8075)
+
         def _draw_meshes(self, gl, meshes) -> None:
             # Opaque first, glass last (blended, no depth writes).
             for glass_pass in (False, True):
@@ -989,22 +1075,32 @@ if QT_AVAILABLE:
                     r, g, b = self._color_overrides.get(mesh["id"],
                                                         mesh["color"])
                     if mesh["glow"]:
-                        gl.glMaterialfv(0x0408, 0x1601, (r, g, b, 1.0))  # EMISSION
+                        gl.glMaterialfv(0x0408, 0x1600, (r, g, b, 1.0))  # EMISSION
                     else:
-                        gl.glMaterialfv(0x0408, 0x1601, (0.0, 0.0, 0.0, 1.0))
+                        gl.glMaterialfv(0x0408, 0x1600, (0.0, 0.0, 0.0, 1.0))
                     gl.glColor4f(r, g, b, 0.45 if glass_pass else 1.0)
-                    gl.glBegin(0x0004)  # TRIANGLES
-                    normals = mesh.get("normals")
-                    for i, (a, bv, c) in enumerate(mesh["tris"]):
-                        if normals is not None:
-                            nx, ny, nz = normals[i]
-                        else:  # a mesh built without normals (old code)
-                            nx, ny, nz = _tri_normal(a, bv, c)
-                        gl.glNormal3f(nx, ny, nz)
-                        gl.glVertex3f(*a)
-                        gl.glVertex3f(*bv)
-                        gl.glVertex3f(*c)
-                    gl.glEnd()
+                    clay = self._live_sculpt_meshes.get(mesh["id"])
+                    if clay is not None:
+                        self._draw_indexed_clay(gl, clay)
+                    elif mesh.get("index_bytes") is not None:
+                        # The ordinary tessellation draws from the
+                        # same retained arrays as clay: smooth vertex
+                        # normals, one indexed draw, so finer round
+                        # forms cost the orbit nothing per frame.
+                        self._draw_indexed_clay(gl, mesh)
+                    else:  # a mesh built without arrays (old code)
+                        gl.glBegin(0x0004)  # TRIANGLES
+                        normals = mesh.get("normals")
+                        for i, (a, bv, c) in enumerate(mesh["tris"]):
+                            if normals is not None:
+                                nx, ny, nz = normals[i]
+                            else:
+                                nx, ny, nz = _tri_normal(a, bv, c)
+                            gl.glNormal3f(nx, ny, nz)
+                            gl.glVertex3f(*a)
+                            gl.glVertex3f(*bv)
+                            gl.glVertex3f(*c)
+                        gl.glEnd()
                 if glass_pass:
                     gl.glDepthMask(True)
                     gl.glDisable(0x0BE2)
@@ -1017,6 +1113,61 @@ if QT_AVAILABLE:
                 (point.x() + 1.0) * self.width() / 2.0,
                 (1.0 - point.y()) * self.height() / 2.0), point
 
+        def _place_live_pill(self, point, width, height, placed, points):
+            """A small pill near its arrow, clear of the other pills.
+
+            Candidates ring the real work point, nearer first and
+            preferring the side away from the viewport centre, so a
+            label sits off the model where it can. Overlap with a
+            pill already placed, or covering another worker point,
+            costs far more than moving one ring out. A crowded
+            viewport therefore spreads its pills instead of stacking
+            them, and the leader line keeps each one tied to its
+            arrow.
+            """
+            directions = ((1, -0.55), (1, 0.55), (-1, -0.55), (-1, 0.55),
+                          (0.45, -1), (0.45, 1), (-0.45, -1), (-0.45, 1),
+                          (1, 0), (-1, 0), (0, -1), (0, 1))
+            outward = (point.x() - self.width() / 2.0,
+                       point.y() - self.height() / 2.0)
+            best = None
+            for gap in (13.0, 28.0, 48.0, 74.0, 106.0, 144.0):
+                for dx, dy in directions:
+                    length = math.hypot(dx, dy)
+                    dx, dy = dx / length, dy / length
+                    reach = gap + (abs(dx) * width
+                                   + abs(dy) * height) / 2.0
+                    rect = QtCore.QRectF(
+                        point.x() + dx * reach - width / 2.0,
+                        point.y() + dy * reach - height / 2.0,
+                        width, height)
+                    if (rect.left() < 3 or rect.top() < 3
+                            or rect.right() > self.width() - 3
+                            or rect.bottom() > self.height() - 3):
+                        continue
+                    score = gap * 0.7
+                    if dx * outward[0] + dy * outward[1] < 0:
+                        score += 30.0  # toward the middle of the model
+                    for other in placed:
+                        hit = rect.adjusted(-4, -3, 4, 3).intersected(other)
+                        if not hit.isEmpty():
+                            score += 25.0 * hit.width() * hit.height()
+                    for other in points:
+                        if other is not point and rect.contains(other):
+                            score += 6000.0
+                    if best is None or score < best[0]:
+                        best = (score, rect)
+            if best is not None:
+                return best[1]
+            # A viewport too small for any ring still keeps the pill
+            # on screen beside its arrow.
+            return QtCore.QRectF(
+                min(max(3.0, point.x() + 13.0),
+                    max(3.0, self.width() - width - 3.0)),
+                min(max(3.0, point.y() - height - 8.0),
+                    max(3.0, self.height() - height - 3.0)),
+                width, height)
+
         def _draw_live_markers(self, painter) -> None:
             """Coloured cursors for active tasks, at their real locations.
 
@@ -1024,14 +1175,15 @@ if QT_AVAILABLE:
             record has no active spatial task, this draws nothing. A
             location outside the current camera is not clamped to a
             false point; the activity list still names that work.
+            Pills say one or two plain words only (Pull, Lighting,
+            Camera). The part, place, and whole job stay in Activity,
+            so a busy swarm never covers the model with long bars.
             """
+            self._live_pill_rects = []
             if not self._live_markers:
                 return
             painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-            font = painter.font()
-            font.setPointSizeF(max(8.0, font.pointSizeF() - 1.0))
-            font.setBold(True)
-            painter.setFont(font)
+            visible = []
             for marker in self._live_markers:
                 location = marker.get("location_cm")
                 if not location or len(location) != 3:
@@ -1041,11 +1193,14 @@ if QT_AVAILABLE:
                         or point.x() < 0 or point.x() > self.width()
                         or point.y() < 0 or point.y() > self.height()):
                     continue
-                color = QtGui.QColor(str(marker.get("color") or "#f5a623"))
+                visible.append((marker, point,
+                                QtGui.QColor(str(marker.get("color")
+                                                 or "#f5a623"))))
+            for _marker, point, color in visible:
                 painter.setPen(QtGui.QPen(QtGui.QColor("#111114"), 1.5))
                 painter.setBrush(color)
                 painter.drawEllipse(point, 4.0, 4.0)
-                cursor = QtGui.QPolygonF([
+                painter.drawPolygon(QtGui.QPolygonF([
                     point,
                     point + QtCore.QPointF(15, 15),
                     point + QtCore.QPointF(8.5, 15.5),
@@ -1053,28 +1208,35 @@ if QT_AVAILABLE:
                     point + QtCore.QPointF(7.5, 27),
                     point + QtCore.QPointF(3.5, 17.5),
                     point + QtCore.QPointF(-2, 22),
-                ])
-                painter.drawPolygon(cursor)
-                if not self._live_labels_visible:
-                    continue
-                subject = marker.get("part_id") or marker.get("label") or "work"
-                text = f"{marker.get('worker') or 'Worker'}: {subject}"
-                if marker.get("phase"):
-                    text += f" ({marker['phase']})"
-                metrics = painter.fontMetrics()
-                width = min(self.width() - 8,
-                            metrics.horizontalAdvance(text) + 28)
-                text = metrics.elidedText(
-                    text, QtCore.Qt.ElideRight, max(20, width - 12))
-                x = min(max(4.0, point.x() + 14.0),
-                        max(4.0, self.width() - width - 4.0))
-                y = min(max(4.0, point.y() + 18.0),
-                        max(4.0, self.height() - 26.0))
-                rect = QtCore.QRectF(x, y, width, 22)
-                painter.setPen(QtCore.Qt.NoPen)
-                painter.setBrush(color)
-                painter.drawRoundedRect(rect, 6, 6)
-                painter.setPen(QtGui.QColor("#111114"))
+                ]))
+            if not self._live_labels_visible:
+                return
+            font = painter.font()
+            font.setPointSizeF(8.5)
+            font.setBold(True)
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            points = [point for _m, point, _c in visible]
+            placed = []
+            for marker, point, color in visible:
+                text = str(marker.get("pill") or _pill_label(marker))
+                width = metrics.horizontalAdvance(text) + 15.0
+                rect = self._place_live_pill(point, width, 18.0,
+                                             placed, points)
+                placed.append(rect)
+                self._live_pill_rects.append((text, QtCore.QRectF(rect)))
+                line = QtGui.QColor(color)
+                line.setAlpha(140)
+                painter.setPen(QtGui.QPen(line, 1.0))
+                painter.drawLine(point, QtCore.QPointF(
+                    min(max(rect.left(), point.x()), rect.right()),
+                    min(max(rect.top(), point.y()), rect.bottom())))
+                back = QtGui.QColor("#141419")
+                back.setAlpha(232)
+                painter.setPen(QtGui.QPen(color, 1.2))
+                painter.setBrush(back)
+                painter.drawRoundedRect(rect, 9, 9)
+                painter.setPen(QtGui.QColor("#e8e4d8"))
                 painter.drawText(rect, QtCore.Qt.AlignCenter, text)
 
         def _draw_selection(self, gl) -> None:
@@ -1090,12 +1252,18 @@ if QT_AVAILABLE:
             gl.glDisable(0x0B50)  # LIGHTING off for the outline
             gl.glColor3f(r, g, b)
             gl.glPolygonMode(0x0408, 0x0001)  # FRONT_AND_BACK, LINE
-            gl.glBegin(0x0004)  # TRIANGLES
-            for a, bv, c in mesh["tris"]:
-                gl.glVertex3f(*a)
-                gl.glVertex3f(*bv)
-                gl.glVertex3f(*c)
-            gl.glEnd()
+            clay = self._live_sculpt_meshes.get(mesh["id"])
+            if clay is not None:
+                self._draw_indexed_clay(gl, clay)
+            elif mesh.get("index_bytes") is not None:
+                self._draw_indexed_clay(gl, mesh)
+            else:
+                gl.glBegin(0x0004)  # TRIANGLES
+                for a, bv, c in mesh["tris"]:
+                    gl.glVertex3f(*a)
+                    gl.glVertex3f(*bv)
+                    gl.glVertex3f(*c)
+                gl.glEnd()
             gl.glPolygonMode(0x0408, 0x0002)  # FILL
             gl.glEnable(0x0B50)
 
