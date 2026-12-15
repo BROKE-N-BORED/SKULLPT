@@ -390,6 +390,58 @@ class Job:
             self.transition("awaiting_approval", reason="description edited")
         return self.state
 
+    def edit_scene_settings(self, edited: dict) -> str:
+        """Save the Settings and Brush window's working copy.
+
+        The window edits cameras, lighting, the Blender setting
+        domains, lamp overrides, and clay strokes in a copy of the
+        whole description, so unknown and untouched fields ride
+        along exactly. This is the gate that keeps that honest: the
+        job must still be the same job (name, kind, and the same
+        written parts in the same order), the whole description is
+        validated before anything is written, the pre-edit copy is
+        snapshotted with rotating generations, the write itself is
+        atomic, and a job past the plan gate goes back to
+        awaiting_approval. Stage attempts already on disk are not
+        deleted; statue_stages.py marks them stale when the approved
+        description no longer matches, exactly as a part edit does.
+        """
+        if self.state in ("building", "checking"):
+            raise GateError(f"cannot edit a job that is {self.state!r} - "
+                            "wait for the build to finish first")
+        if self.state == "filed":
+            raise GateError("cannot edit a filed job - it lives in the "
+                            "Library now; duplicate it to change it")
+        if not isinstance(edited, dict):
+            raise ValueError("scene settings need a description object")
+        current = self.load_description()
+        if (edited.get("name") != current.get("name")
+                or edited.get("kind") != current.get("kind")):
+            raise ValueError("that is not this job's description")
+        before = [p.get("id") for p in current.get("parts") or []
+                  if isinstance(p, dict)]
+        after = [p.get("id") for p in edited.get("parts") or []
+                 if isinstance(p, dict)]
+        if before != after:
+            raise ValueError(
+                "the settings window cannot add, remove, or rename "
+                "parts; the parts on disk were left alone")
+        problems = desc_mod.validate(edited)
+        if problems:
+            raise desc_mod.DescriptionError(
+                "that edit would break the description:\n- "
+                + "\n- ".join(problems))
+        if edited == current:
+            return self.state
+        self.snapshot_description("description.before-settings-edit.json")
+        desc_mod.dump(edited, self.desc_path)
+        self.log("scene_settings_edited")
+        if self.state not in ("draft", "awaiting_approval"):
+            self._state.pop("failure", None)
+            self._save()
+            self.transition("awaiting_approval", reason="description edited")
+        return self.state
+
 
 def recover_stale_jobs(workspace: str | Path) -> list[str]:
     """Jobs left in `building`/`checking` by a crash or a closed Bench

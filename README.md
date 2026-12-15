@@ -1,4 +1,4 @@
-# SKULLPT - v1.21
+# SKULLPT - v1.22
 
 A standalone design & asset workshop. Plain language in, real files out:
 detailed UI components, websites, graphics, characters, and small 3D scenes,
@@ -678,10 +678,10 @@ write only their own vertex deltas, and one merge worker applies
 them in description order. Each worker lands the exact subdivided
 clay it measured and one file per finished stroke before reporting
 that stroke done, so **Live work** bends the real clay as strokes
-finish. It never shows an active stroke as finished, recomputes a
-brush in the window, or animates between worker results. Reopening
-shows the same recorded clay. No sculpt settings means no sculpting
-is invented. There is no brush window yet.
+finish. Live work never shows an active stroke as finished,
+recomputes a brush itself, or animates between worker results.
+Reopening shows the same recorded clay. No sculpt settings means no
+sculpting is invented.
 
 Cameras carry `lens_mm`, focus, clip, shift, and `turntable_views`.
 A `lighting` block carries exposure, world, fog, and named key,
@@ -692,6 +692,32 @@ keys, particles, rigid bodies, compositing, and color management.
 One real worker per light, camera, bone, channel, or node chain,
 applied deterministically, and the same result sequentially. The
 full plain schema and honest limits are in `skullpt/blender_domains.py`.
+
+None of that has to be typed. **Settings and Brush** (icon rail or
+Windows menu) edits the same real settings in plain words, one tab at
+a time: Brush, Cameras, Lighting, Animation, Bones, Wiring, Parts,
+and Finish, with smaller tabs inside Lighting, Wiring, and Parts so
+nothing is one long scroll. Every setting the build reads has a
+control and a blank field means it is not written. In the Brush tab
+you pick a part and a brush, turn painting on, and click or drag on
+the clay itself. The brush starts sized to the part (reach about 15%
+of its middle size), a ring under the mouse shows the real reach, and
+the clay bends in the editor as you paint, creases included while you
+drag them. That is the same subdivided clay Blender builds
+(`skullpt/clay_mesh.py`, measured against real Blender to about a
+micron at clay fineness 2, 3, and 4) bent with the one shared sculpt
+implementation the Blender workers run, so the bend you see is the
+bend the build makes, repeat and mirror copies included. Only the
+chosen stroke keeps a thin marker; the clay itself shows the rest,
+and editing, removing, or undoing a stroke bends it again to match.
+The plain limits: clicks are ray cast against the part's original
+unbent surface, in scene centimetres, which is the same surface the
+build measures every stroke against, so a big bend does not move
+where the next stroke lands; and an imported mesh gets no live clay,
+because its shape is a mesh file, not clay SKULLPT built. Saving
+checks the whole description, keeps the old copy beside the job,
+writes atomically, leaves unknown fields alone, and sends an approved
+job back through approval. Undo walks changes back before saving.
 
 ## v1.19 - car-body shapes (C1-C5)
 

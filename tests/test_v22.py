@@ -91,7 +91,7 @@ class VersionTests(unittest.TestCase):
     """v1.16 everywhere."""
 
     def test_version_is_1_12(self):
-        self.assertEqual(__version__, "1.21")
+        self.assertEqual(__version__, "1.22")
 
     def test_docs_name_1_12(self):
         self.assertIn("v1.19", (ROOT / "README.md").read_text())

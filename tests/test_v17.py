@@ -686,13 +686,15 @@ class QtCharacterWindowTests(_QtCase):
         window = self._bench()
         # The menu bar carries its own tool button (empty tooltip);
         # the rail's buttons are the ones with tooltips. v1.9 (N19)
-        # adds Recipes between Library and Render.
+        # adds Recipes between Library and Render; Settings
+        # and Brush joins the rail with the editor window.
         tips = sorted(btn.toolTip()
                       for btn in window.findChildren(QtWidgets.QToolButton)
                       if btn.toolTip())
         self.assertEqual(tips, ["Character Studio", "How to Use",
                                 "Images", "Jobs", "Library", "Recipes",
-                                "Render", "Settings", "Statue Stages"])
+                                "Render", "Settings", "Settings and Brush",
+                                "Statue Stages"])
 
     def test_character_window_opens_with_its_controls(self):
         from skullpt import qtwindows

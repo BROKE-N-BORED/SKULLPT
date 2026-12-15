@@ -13,6 +13,7 @@ next to the asset so the asset can be re-made or varied later.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -665,7 +666,12 @@ def dump(desc: dict, path: str | Path) -> None:
     problems = validate(desc)
     if problems:
         raise DescriptionError("Invalid Description File:\n- " + "\n- ".join(problems))
-    Path(path).write_text(json.dumps(desc, indent=2) + "\n", encoding="utf-8")
+    # Atomic, like job.json: write beside the file and rename, so a
+    # crash or a reader mid-save never sees a torn Description File.
+    target = Path(path)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(desc, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
 
 
 def plain_summary(desc: dict, max_summary_chars: int = 240) -> str:

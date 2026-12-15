@@ -4071,6 +4071,9 @@ can orbit. Its side panel has <b>Parts</b>, <b>Renders</b>, and
 <b>Settings</b> tabs. <b>Character
 Studio</b> shapes a human with sliders, a skin and a rig.
 <b>Statue Stages</b> builds one judged stage at a time.
+<b>Settings and Brush</b> edits a job's cameras, lighting, animation,
+bones, wiring, part settings, finish, and clay brush strokes in plain
+words.
 <b>Images</b> is where you keep or reject generated pictures.
 <b>Library</b> holds everything you have filed. <b>Recipes</b>
 keeps the recipes your filed jobs graduate into, so you can start
@@ -4138,9 +4141,45 @@ brushes in scene centimetres. Sculpt workers take different tools
 and places of one body at the same time and one merge worker applies
 their vertex changes in order. Finished strokes bend the clay in
 Live work as their worker files land. A stroke still being worked
-on is not shown as finished, and the window does not animate or
+on is not shown as finished, and Live work does not animate or
 recompute brush strokes. No sculpt settings means no sculpting
-is invented. There is no brush window yet.</p>
+is invented.</p>
+<h3>Settings and Brush</h3>
+<p>Open <b>Settings and Brush</b> from the pencil on the icon rail or
+the Windows menu, and choose a job. One tab at a time: Brush, Cameras,
+Lighting, Animation, Bones, Wiring, Parts, and Finish. Lighting,
+Wiring, and Parts have smaller tabs inside, so nothing is one long
+scroll. Add a camera, light, movement, bone, chain, rule, driver,
+unwrap, modifier, shape key, particle system, or physics body, pick
+it in the list, and change its plain fields. A blank field means that
+setting is not written, which is different from zero. Room and lamps
+holds exposure, the plain sun, room color, fog, lamp bulbs together,
+and one lamp on its own. Finish holds glare, denoise, and color.</p>
+<p>In <b>Brush</b>, pick a part, pick pull, push, carve, crease,
+smooth, or detail, set the reach and how far the clay moves, then
+press <b>Paint on the clay</b> and click or drag on the model. The
+brush starts sized to the part, and a ring under the mouse shows its
+real reach. A crease goes from where you press to where you let go,
+and presses in while you drag it. The clay bends here as you paint:
+this window builds the same subdivided clay Blender makes, measured
+against Blender to about a micron at clay fineness 2 to 4, and runs
+the same brush maths the build runs, so the bend you see is the bend
+the build makes. Repeat and mirror copies bend with their part, and
+only the chosen stroke keeps a thin marker. One plain limit: clicks
+land on the part's original unbent surface, the same surface the
+build measures strokes against, so a big bend does not move where the
+next stroke lands. An imported mesh gets no live clay here, because
+its shape is a mesh file, not clay SKULLPT built. Turn painting off
+to drag the view around. Strokes are listed under the brush and can
+be edited by number or removed, and the clay bends again to match.</p>
+<p>Nothing saves until <b>Save settings</b>. <b>Undo</b> walks changes
+back first. Saving checks the whole description and says what is
+wrong in plain words, keeps the old copy beside the job, and sends an
+approved job back through approval, so stage work that no longer
+matches says it needs a rebuild. The limits are real: whole objects
+move, bones carry whole parts, surface wiring is grain driving shine,
+geometry nodes make a part finer or move it, and the finish effects
+are glare and denoise.</p>
 <h3>Pictures</h3>
 <p>Type "picture of a wooden sign" in the chat to generate reference
 pictures. Keep the ones you like in the Images window; the first kept

@@ -44,15 +44,24 @@ def angle_for_shape(shape) -> float:
     return CREASE_ANGLES.get(str(shape or ""), DEFAULT_ANGLE)
 
 
-def render_arrays(vertices, triangles, angle_deg: float) -> dict:
-    """Indexed GL client arrays with smooth vertex normals.
+def render_topology(vertices, triangles, angle_deg: float) -> dict:
+    """The crease decisions for one mesh, made once.
 
-    ``vertices`` are [x, y, z] rows and ``triangles`` index triples
-    into them.  Degenerate triangles (a sphere pole quad's empty
-    half) draw nothing and are dropped.  The result carries the
-    retained byte arrays the viewport draws from, plus the render
-    vertices and normals themselves so tests can read the shading
-    without a GL context.
+    Which triangles draw, which faces share a normal at each vertex
+    (the clustering under ``angle_deg``), the duplicated render
+    rows those clusters need, and the index bytes.  None of that
+    depends on where a brush stroke later moves the vertices, and
+    clustering a dense clay is the expensive part of shading it, so
+    a caller deforming one mesh again and again keeps this and
+    hands it to :func:`arrays_for_topology` per deform.  The creases
+    are then the reference mesh's creases -- for clay, the authored
+    ones: a mechanical edge stays crisp however a stroke bends the
+    surface beside it, instead of a crease flickering in and out as
+    a drag crosses the angle.  Reuse it only for vertices in the
+    same order.
+
+    Degenerate triangles in the reference (a sphere pole quad's
+    empty half) draw nothing and are dropped here.
     """
     faces = []          # (a, b, c) that really draw
     crosses = []        # unnormalised face normal: direction x area
@@ -70,21 +79,20 @@ def render_arrays(vertices, triangles, angle_deg: float) -> dict:
         crosses.append((nx, ny, nz))
         units.append((nx / length, ny / length, nz / length))
 
-    incident: list[list[int]] = [[] for _ in vertices]
+    incident: list[list] = [[] for _ in vertices]
     for face, corners in enumerate(faces):
-        for vertex in corners:
-            incident[vertex].append(face)
+        for corner, vertex in enumerate(corners):
+            incident[vertex].append((face, corner))
 
     # cos of the crease angle; angle 0 must split even coplanar
     # neighbours only when they are not the same plane, so a shard's
     # flat facets stay flat without splitting one quad's diagonal.
     limit = math.cos(math.radians(angle_deg)) if angle_deg > 0 else 0.999999
-    render_vertices: list = []
-    render_normals: list = []
-    corner_at: dict[tuple[int, int], int] = {}  # (vertex, face) -> row
+    sources: list = []  # the mesh vertex each render row copies
+    rows = [0] * (len(faces) * 3)       # face * 3 + corner -> row
     for vertex, touching in enumerate(incident):
-        clusters: list[list] = []  # [sum x, sum y, sum z, [faces]]
-        for face in touching:
+        clusters: list[list] = []  # [sum x, sum y, sum z, [corners]]
+        for face, corner in touching:
             unit = units[face]
             for cluster in clusters:
                 sx, sy, sz = cluster[0], cluster[1], cluster[2]
@@ -93,35 +101,101 @@ def render_arrays(vertices, triangles, angle_deg: float) -> dict:
                     cluster[0] += crosses[face][0]
                     cluster[1] += crosses[face][1]
                     cluster[2] += crosses[face][2]
-                    cluster[3].append(face)
+                    cluster[3].append((face, corner))
                     break
             else:
                 clusters.append([crosses[face][0], crosses[face][1],
-                                 crosses[face][2], [face]])
-        for sx, sy, sz, members in clusters:
-            length = math.sqrt(sx * sx + sy * sy + sz * sz)
-            normal = ((sx / length, sy / length, sz / length) if length
-                      else (0.0, 0.0, 1.0))
-            row = len(render_vertices)
-            render_vertices.append(tuple(vertices[vertex]))
-            render_normals.append(normal)
-            for face in members:
-                corner_at[(vertex, face)] = row
+                                 crosses[face][2], [(face, corner)]])
+        for _sx, _sy, _sz, members in clusters:
+            row = len(sources)
+            sources.append(vertex)
+            for face, corner in members:
+                rows[face * 3 + corner] = row
 
-    indices = array("I")
-    for face, corners in enumerate(faces):
-        for vertex in corners:
-            indices.append(corner_at[(vertex, face)])
+    return {
+        # Per drawn triangle: its mesh vertices, then the render
+        # row each corner's normal lands on.  One flat tuple per
+        # triangle is what makes the per-deform pass a single loop.
+        "corners": tuple(
+            (a, b, c, rows[face * 3], rows[face * 3 + 1],
+             rows[face * 3 + 2])
+            for face, (a, b, c) in enumerate(faces)),
+        "sources": tuple(sources),
+        "index_bytes": array("I", rows).tobytes(),
+        "index_count": len(rows),
+    }
+
+
+def arrays_for_topology(vertices, topology: dict) -> dict:
+    """Render arrays for ``vertices`` under a kept topology.
+
+    Only what a deform actually moves is recomputed: the render
+    positions (each row copies its mesh vertex, moved by nothing
+    here) and the normals, the same area-weighted average of each
+    cluster's face crosses :func:`render_arrays` makes, summed in
+    face order in one pass over the triangles.  A triangle a deform
+    flattens contributes its near-zero cross and draws nothing; the
+    index bytes are the topology's, unchanged.
+    """
+    sources = topology["sources"]
+    count = len(sources)
+    sum_x = [0.0] * count
+    sum_y = [0.0] * count
+    sum_z = [0.0] * count
+    for a, b, c, row_a, row_b, row_c in topology["corners"]:
+        va, vb, vc = vertices[a], vertices[b], vertices[c]
+        ux, uy, uz = vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]
+        vx, vy, vz = vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        sum_x[row_a] += nx
+        sum_y[row_a] += ny
+        sum_z[row_a] += nz
+        sum_x[row_b] += nx
+        sum_y[row_b] += ny
+        sum_z[row_b] += nz
+        sum_x[row_c] += nx
+        sum_y[row_c] += ny
+        sum_z[row_c] += nz
+
+    render_normals = []
+    flat_normals = []
+    for sx, sy, sz in zip(sum_x, sum_y, sum_z):
+        length = math.sqrt(sx * sx + sy * sy + sz * sz)
+        if length:
+            normal = (sx / length, sy / length, sz / length)
+        else:
+            normal = (0.0, 0.0, 1.0)
+        render_normals.append(normal)
+        flat_normals.extend(normal)
+    render_vertices = [tuple(vertices[vertex]) for vertex in sources]
     return {
         "render_vertices": render_vertices,
         "render_normals": render_normals,
         "vertex_bytes": array(
-            "f", (item for row in render_vertices for item in row)).tobytes(),
-        "normal_bytes": array(
-            "f", (item for row in render_normals for item in row)).tobytes(),
-        "index_bytes": indices.tobytes(),
-        "index_count": len(indices),
+            "f", [item for row in render_vertices
+                  for item in row]).tobytes(),
+        "normal_bytes": array("f", flat_normals).tobytes(),
+        "index_bytes": topology["index_bytes"],
+        "index_count": topology["index_count"],
     }
+
+
+def render_arrays(vertices, triangles, angle_deg: float) -> dict:
+    """Indexed GL client arrays with smooth vertex normals.
+
+    ``vertices`` are [x, y, z] rows and ``triangles`` index triples
+    into them.  Degenerate triangles (a sphere pole quad's empty
+    half) draw nothing and are dropped.  The result carries the
+    retained byte arrays the viewport draws from, plus the render
+    vertices and normals themselves so tests can read the shading
+    without a GL context.  One call, creases decided on these very
+    vertices; a mesh deformed repeatedly keeps a
+    :func:`render_topology` instead.
+    """
+    return arrays_for_topology(
+        vertices, render_topology(vertices, triangles, angle_deg))
 
 
 def arrays_for_triangles(triangles, angle_deg: float) -> dict:

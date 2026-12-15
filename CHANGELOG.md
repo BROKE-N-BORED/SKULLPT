@@ -1,5 +1,54 @@
 # SKULLPT — Changelog
 
+## v1.22 - 2026-12-15 - Settings and Brush
+
+The swarm settings and clay strokes have a native window now, instead
+of living in the Description File only. **Settings and Brush** opens
+from the icon rail or the Windows menu, one compartment at a time:
+Brush, Cameras, Lighting (lights, then room and lamps), Animation,
+Bones, Wiring (surface, geometry nodes, rules, drivers), Parts (UVs,
+modifiers, shape keys, particles, physics), and Finish (glare,
+denoise, color). Every setting the build really reads has a plain
+control, and no control is decorative: camera lens, focus, clip,
+shift and turntable; light kind, place, aim, strength, color, shadow,
+size, angle and edge; exposure, sun, room, fog, lamp bulbs together
+and one lamp on its own; timeline and keyframed moments; bones with
+parents and whole parts; the noise to roughness chain; geometry
+subdivide or transform; constraints and drivers; unwraps, modifiers,
+shape keys, particles, and rigid bodies. Items can be added, edited,
+and removed. A blank field means the setting is not written.
+
+The Brush tab bends the clay live: pick a part and pull, push, carve,
+crease, smooth, or detail, turn painting on, and click or drag on the
+clay. The brush starts sized to the part, reach about 15% of its
+middle size, and a ring under the mouse shows the real reach. A drag
+lays one stroke each half reach; a crease goes from press to release
+and presses in while you drag it. The editor builds the same
+subdivided clay Blender makes (`skullpt/clay_mesh.py`, measured
+against real Blender to about a micron at clay fineness 2, 3, and 4)
+and bends it with the one shared sculpt implementation the Blender
+workers run, so the bend on screen is the bend the build makes, not
+an approximation of it. Every sculpted part bends, repeat and mirror
+copies included, and only the chosen stroke keeps a thin marker.
+Strokes can be listed, edited by number, and removed, clay fineness
+is set per part, and an edit, a removal, or an undo bends the clay
+again to match; a stroke left invalid mid-edit is skipped, never
+half-applied. The plain limits: clicks land on the part's original
+unbent surface, the same surface the build measures every stroke
+against, so a big bend does not move where the next stroke lands; and
+an imported mesh gets no live clay, because its shape is a mesh file,
+not clay SKULLPT built.
+
+Saving validates the whole description first and says what is wrong
+in the window's own words, snapshots the old copy beside the job,
+writes atomically, keeps unknown and untouched fields exactly, and
+sends an approved job back through approval so stage work that no
+longer matches says it needs a rebuild. Undo walks changes back
+before saving. Nothing is selected when the window opens. The honest
+limits stay the same: object animation channels, whole parts to
+bones, noise to roughness, subdivide or transform geometry nodes, and
+glare and denoise.
+
 ## v1.21 - 2026-12-15 - Smooth live clay
 
 The clay bends live now. Finished sculpt strokes land as the exact

@@ -2569,6 +2569,15 @@ def _subdivide_clay(part, obj):
             "CATMULL_CLARK" if round_clay else "SIMPLE")
         subdiv.levels = levels
         subdiv.render_levels = levels
+        # The editor's clay (skullpt/clay_mesh.py) is this same mesh,
+        # so these two are named, not left to Blender's defaults:
+        # round clay sits on its limit surface, mechanical SIMPLE
+        # caps stay bilinear (the limit step would shift a cap's
+        # interior vertices inside its own plane), and quality keeps
+        # up with level 4, whose poles and cap centres the default
+        # quality 3 leaves off the true limit.
+        subdiv.use_limit_surface = round_clay
+        subdiv.quality = max(3, levels)
         bpy.ops.object.select_all(action="DESELECT")
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj

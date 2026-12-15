@@ -625,11 +625,26 @@ def _ray_triangle(origin, direction, a, b, c) -> float | None:
     return t if t > 1e-6 else None
 
 
-def pick_mesh(meshes, origin, direction) -> str | None:
-    """The id of the nearest mesh the ray hits, or None."""
-    best_id: str | None = None
+def pick_mesh_point(meshes, origin, direction,
+                    part_id: str | None = None) -> dict | None:
+    """The nearest real surface point the ray hits, or None.
+
+    Same triangles the viewport draws, so a brush click lands on
+    the surface the user sees, in scene centimetres. part_id keeps
+    the brush on the one part being sculpted, even when another
+    part stands in front of the click.
+
+    The hit also carries "normal": the hit triangle's unit normal,
+    flipped to face back along the ray (toward the camera), since
+    a part is solid and its winding is not promised to face out.
+    That is what lets the brush ring lie in the surface's own
+    plane instead of floating flat on the screen.
+    """
+    best: dict | None = None
     best_t = float("inf")
     for mesh in meshes:
+        if part_id is not None and mesh["id"] != part_id:
+            continue
         bounds = mesh.get("bounds")
         if bounds is not None and not _ray_box(origin, direction,
                                                bounds["min"], bounds["max"]):
@@ -638,8 +653,146 @@ def pick_mesh(meshes, origin, direction) -> str | None:
             t = _ray_triangle(origin, direction, *tri)
             if t is not None and t < best_t:
                 best_t = t
-                best_id = mesh["id"]
-    return best_id
+                normal = _tri_normal(*tri)
+                if sum(normal[i] * direction[i] for i in range(3)) > 0.0:
+                    normal = tuple(-v for v in normal)
+                best = {"part_id": mesh["id"],
+                        "at_cm": [origin[i] + direction[i] * t
+                                  for i in range(3)],
+                        "distance_cm": t,
+                        "normal": list(normal)}
+    return best
+
+
+def _tangent_ring_cm(center, normal, radius_cm: float,
+                     segments: int = 48, offset_cm: float = 0.0) -> list:
+    """A real circle in the surface's tangent plane, in cm.
+
+    Every point sits radius_cm from the hit, in the plane the
+    surface normal defines, lifted offset_cm along that normal.
+    Projected point by point, the ring foreshortens as the surface
+    turns away - near a silhouette it goes edge-on and stays on
+    the clay, where a screen-space circle kept its full round
+    shape and read as floating. It is the tangent plane, not a
+    true wrap over the mesh: on a tight curve the ring's far edge
+    can stand a little proud of the clay under it, the way a real
+    brush rim does, but it never lies about the surface's tilt.
+    A normal with no length falls back to facing up.
+    """
+    length = math.sqrt(sum(float(v) ** 2 for v in normal))
+    n = ((0.0, 0.0, 1.0) if length < 1e-9
+         else tuple(float(v) / length for v in normal))
+    # Any axis the normal is not nearly parallel to seeds the basis.
+    seed = (0.0, 0.0, 1.0) if abs(n[2]) < 0.9 else (1.0, 0.0, 0.0)
+
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0])
+
+    side = cross(seed, n)
+    side_len = math.sqrt(sum(v * v for v in side)) or 1.0
+    side = tuple(v / side_len for v in side)
+    up = cross(n, side)  # already unit: n and side are, and square
+    base = [float(center[i]) + n[i] * offset_cm for i in range(3)]
+    points = []
+    for s in range(segments):
+        t = 2 * math.pi * s / segments
+        points.append([base[i] + radius_cm * (math.cos(t) * side[i]
+                                              + math.sin(t) * up[i])
+                       for i in range(3)])
+    return points
+
+
+def _usable_normal(normal) -> list | None:
+    """A normal as three finite floats with real length, or None."""
+    try:
+        values = [float(v) for v in normal]
+    except (TypeError, ValueError):
+        return None
+    if (len(values) != 3 or not all(math.isfinite(v) for v in values)
+            or math.sqrt(sum(v * v for v in values)) < 1e-9):
+        return None
+    return values
+
+
+def _point_triangle_distance2(point, a, b, c, normal) -> float:
+    """Squared distance from a point to a triangle, in cm.
+
+    Inside the triangle that is the plain distance to its plane;
+    outside, the nearest place on its three edges. A degenerate
+    (zero-area) triangle is only its edges.
+    """
+    def segment2(p, q):
+        edge = [q[i] - p[i] for i in range(3)]
+        length2 = sum(v * v for v in edge)
+        t = (0.0 if length2 < 1e-12 else
+             min(1.0, max(0.0, sum((point[i] - p[i]) * edge[i]
+                                   for i in range(3)) / length2)))
+        return sum((point[i] - p[i] - t * edge[i]) ** 2 for i in range(3))
+
+    v0 = [b[i] - a[i] for i in range(3)]
+    v1 = [c[i] - a[i] for i in range(3)]
+    d00 = sum(v * v for v in v0)
+    d01 = sum(v0[i] * v1[i] for i in range(3))
+    d11 = sum(v * v for v in v1)
+    denom = d00 * d11 - d01 * d01
+    if denom > 1e-12:
+        depth = sum((point[i] - a[i]) * normal[i] for i in range(3))
+        flat = [point[i] - depth * normal[i] - a[i] for i in range(3)]
+        d20 = sum(flat[i] * v0[i] for i in range(3))
+        d21 = sum(flat[i] * v1[i] for i in range(3))
+        u = (d11 * d20 - d01 * d21) / denom
+        v = (d00 * d21 - d01 * d20) / denom
+        if u >= -1e-9 and v >= -1e-9 and u + v <= 1.0 + 1e-9:
+            return depth * depth
+    return min(segment2(a, b), segment2(b, c), segment2(c, a))
+
+
+def _nearest_surface_normal(meshes, center,
+                            part_id: str | None = None) -> list | None:
+    """The unit normal of the scene triangle nearest a point.
+
+    This is how a stroke marker, which remembers only where it
+    landed, finds the surface it landed on again: the point was
+    picked off that surface, so its own triangle is the nearest
+    one (within the rounding the stroke was saved with). A given
+    part_id keeps the search on that part; without one, parts are
+    tried nearest-bounds first and skipped once even their bounds
+    are farther than the best triangle found, so a crowded scene
+    costs about the one part the point sits on. The normal keeps
+    the triangle's own winding; the caller turns it to the camera.
+    None when there is no triangle to find.
+    """
+    point = [float(v) for v in center]
+    candidates = []
+    for mesh in meshes:
+        if part_id is not None and mesh["id"] != part_id:
+            continue
+        bounds = mesh.get("bounds")
+        gap2 = 0.0 if bounds is None else sum(
+            max(bounds["min"][i] - point[i], 0.0,
+                point[i] - bounds["max"][i]) ** 2 for i in range(3))
+        candidates.append((gap2, mesh))
+    best: list | None = None
+    best2 = float("inf")
+    for gap2, mesh in sorted(candidates, key=lambda row: row[0]):
+        if gap2 > best2:
+            break  # sorted: no later part can come closer either
+        tris = mesh["tris"]
+        normals = mesh.get("normals")
+        if not normals or len(normals) != len(tris):
+            normals = [_tri_normal(*tri) for tri in tris]
+        for tri, normal in zip(tris, normals):
+            distance2 = _point_triangle_distance2(point, *tri, normal)
+            if distance2 < best2:
+                best2, best = distance2, list(normal)
+    return best
+
+
+def pick_mesh(meshes, origin, direction) -> str | None:
+    """The id of the nearest mesh the ray hits, or None."""
+    hit = pick_mesh_point(meshes, origin, direction)
+    return hit["part_id"] if hit else None
 
 
 # ------------------------------------------------------------- live viewport
@@ -664,9 +817,13 @@ if QT_AVAILABLE:
             self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
 
         def paintEvent(self, _event) -> None:  # noqa: N802 - Qt naming
-            if not self._viewport._live_markers:
+            if not (self._viewport._live_markers
+                    or self._viewport._stroke_markers
+                    or self._viewport.brush_cursor):
                 return
             painter = QtGui.QPainter(self)
+            self._viewport._draw_stroke_markers(painter)
+            self._viewport._draw_brush_cursor(painter)
             self._viewport._draw_live_markers(painter)
             painter.end()
 
@@ -678,6 +835,11 @@ if QT_AVAILABLE:
         partHovered = QtCore.Signal(str)  # "" when hovering empty space
         partDoubleClicked = QtCore.Signal(str)  # a double-click on a part
         partEyedropper = QtCore.Signal(str)  # a Ctrl+click on a part
+        # Brush mode: a left press, drag, and release on the clay,
+        # each carrying the real surface hit (or None for a miss).
+        brushPressed = QtCore.Signal(object)
+        brushDragged = QtCore.Signal(object)
+        brushReleased = QtCore.Signal(object)
 
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -703,13 +865,31 @@ if QT_AVAILABLE:
             # come only from active event-record tasks.
             self._visible_parts: set[str] | None = None
             self._live_markers: list[dict] = []
-            # Exact subdivided clay by part, built only from landed
-            # sculpt worker artifacts. Empty means the ordinary
-            # scene tessellation; this widget never recomputes a
-            # brush stroke or animates between worker results.
+            # Versioned clay by part, supplied by the caller: Statue
+            # passes clay built from landed sculpt worker artifacts,
+            # and the editor passes clay bent live with the shared
+            # sculpt math. Empty means the ordinary scene
+            # tessellation; this widget only draws what it is given
+            # and never recomputes a stroke itself.
             self._live_sculpt_meshes: dict[str, dict] = {}
             self._live_labels_visible = True
             self._live_pill_rects: list = []
+            # The clay itself bends live in the editor, so markers
+            # no longer stand in for strokes: _stroke_markers holds
+            # at most the one chosen stroke, and the brush cursor
+            # is the ring under the mouse. Nothing else is drawn
+            # over the clay for a stroke.
+            self._stroke_markers: list[dict] = []
+            # Surface normals found for marker points, by part and
+            # point, for this scene only: finding one scans a part's
+            # triangles, and an orbit redraws the marker every frame.
+            self._marker_normal_cache: dict = {}
+            self._brush_mode = False
+            self._brush_part: str | None = None
+            self._brush_down = False
+            self._brush_radius_cm: float | None = None
+            self._brush_cursor_hit: dict | None = None
+            self._brush_pick_pos: QtCore.QPoint | None = None
             self._press_pos: QtCore.QPoint | None = None
             self._last_pick_pos: QtCore.QPoint | None = None
             # Orbit camera: target + distance + azimuth/elevation (degrees).
@@ -775,12 +955,13 @@ if QT_AVAILABLE:
                 self._marker_overlay.update()
 
         def set_live_sculpt_meshes(self, meshes) -> None:
-            """Replace sculpted parts with landed worker clay.
+            """Replace sculpted parts with caller-built clay.
 
-            Camera, visibility, arrows, and labels are untouched.
-            A repaint happens only when an accepted mesh version
-            changes, so the 50 ms event poll does not redraw a large
-            clay mesh just to learn that nothing new landed.
+            Statue supplies landed worker clay; the editor supplies
+            clay bent live with the shared sculpt math. Camera,
+            visibility, arrows, and labels are untouched. A repaint
+            happens only when a mesh version changes, so a poll that
+            learns nothing new does not redraw a large clay mesh.
             """
             rows = dict(meshes or {})
             before = {part: mesh.get("version")
@@ -807,8 +988,8 @@ if QT_AVAILABLE:
             """The grid spacing in cm - the legend's true step (span/10)."""
             return self.span() / 10.0
 
-        def pick(self, x: int, y: int) -> str | None:
-            """The part id under pixel (x, y), or None (T11)."""
+        def _ray(self, x: int, y: int):
+            """The world ray through pixel (x, y), or None."""
             if not self._scene or self.width() < 1 or self.height() < 1:
                 return None
             proj, view = self._matrices()
@@ -826,11 +1007,117 @@ if QT_AVAILABLE:
                          far_world.y() - near_world.y(),
                          far_world.z() - near_world.z())
             length = math.sqrt(sum(v * v for v in direction)) or 1.0
-            direction = tuple(v / length for v in direction)
-            meshes = [mesh for mesh in self._scene["meshes"]
-                      if self._visible_parts is None
-                      or mesh["id"] in self._visible_parts]
-            return pick_mesh(meshes, self.camera_position(), direction)
+            return tuple(v / length for v in direction)
+
+        def _pickable(self) -> list:
+            return [mesh for mesh in self._scene["meshes"]
+                    if self._visible_parts is None
+                    or mesh["id"] in self._visible_parts]
+
+        def pick(self, x: int, y: int) -> str | None:
+            """The part id under pixel (x, y), or None (T11)."""
+            direction = self._ray(x, y)
+            if direction is None:
+                return None
+            return pick_mesh(self._pickable(), self.camera_position(),
+                             direction)
+
+        def pick_surface(self, x: int, y: int,
+                         part_id: str | None = None) -> dict | None:
+            """The real surface point under pixel (x, y), in cm.
+
+            The brush uses this, so a stroke is placed where the
+            click truly landed on the drawn clay.
+            """
+            direction = self._ray(x, y)
+            if direction is None:
+                return None
+            return pick_mesh_point(self._pickable(),
+                                   self.camera_position(), direction,
+                                   part_id)
+
+        # -- brush mode ---------------------------------------------------
+        @property
+        def brush_mode(self) -> bool:
+            return self._brush_mode
+
+        @property
+        def stroke_markers(self) -> list[dict]:
+            return [dict(row) for row in self._stroke_markers]
+
+        @property
+        def brush_radius_cm(self) -> float | None:
+            return self._brush_radius_cm
+
+        @property
+        def brush_cursor(self) -> dict | None:
+            """The brush ring now on screen, or None.
+
+            The real surface hit under the mouse (part_id, at_cm,
+            distance_cm, and the camera-facing surface normal, as
+            pick_surface returns it) plus the radius_cm the ring
+            is sized to. None whenever brush mode is off, no radius
+            is set, or the mouse is not on the brush part.
+            """
+            if (not self._brush_mode or self._brush_cursor_hit is None
+                    or self._brush_radius_cm is None):
+                return None
+            row = dict(self._brush_cursor_hit)
+            row["at_cm"] = list(row["at_cm"])
+            if row.get("normal") is not None:
+                row["normal"] = list(row["normal"])
+            row["radius_cm"] = self._brush_radius_cm
+            return row
+
+        def set_brush_mode(self, on: bool,
+                           part_id: str | None = None) -> None:
+            """Left drag paints instead of orbiting while this is on."""
+            self._brush_mode = bool(on)
+            self._brush_part = part_id
+            self._brush_down = False
+            # Off, on, or a different part: any ring on screen is
+            # stale until the mouse moves over the clay again.
+            self._clear_brush_cursor()
+            self.setCursor(QtCore.Qt.CrossCursor if on
+                           else QtCore.Qt.ArrowCursor)
+
+        def set_brush_radius(self, radius_cm: float | None) -> None:
+            """The real brush reach the cursor ring is sized to.
+
+            None (or anything that is not a positive finite number,
+            e.g. a half-typed field) hides the ring; the surface
+            hit is kept, so a valid radius shows it again in place.
+            """
+            try:
+                value = None if radius_cm is None else float(radius_cm)
+            except (TypeError, ValueError):
+                value = None
+            if value is not None and not (math.isfinite(value)
+                                          and value > 0.0):
+                value = None
+            if value != self._brush_radius_cm:
+                self._brush_radius_cm = value
+                self._marker_overlay.update()
+
+        def _set_brush_cursor(self, hit) -> None:
+            row = dict(hit) if hit else None
+            if row is not None:
+                row["at_cm"] = list(row["at_cm"])
+                if row.get("normal") is not None:
+                    row["normal"] = list(row["normal"])
+            if row != self._brush_cursor_hit:
+                self._brush_cursor_hit = row
+                self._marker_overlay.update()
+
+        def _clear_brush_cursor(self) -> None:
+            # Forget the throttled pick spot too, so the next mouse
+            # move re-picks at once instead of waiting out 4 px.
+            self._brush_pick_pos = None
+            self._set_brush_cursor(None)
+
+        def set_stroke_markers(self, rows) -> None:
+            self._stroke_markers = [dict(row) for row in (rows or [])]
+            self._marker_overlay.update()
 
         # -- scene ------------------------------------------------------
         def set_scene(self, desc: dict | None, mesh_dirs=None) -> None:
@@ -841,8 +1128,24 @@ if QT_AVAILABLE:
             self._visible_parts = None
             self._live_markers = []
             self._live_sculpt_meshes = {}
+            self._stroke_markers = []
+            self._marker_normal_cache = {}
+            self._clear_brush_cursor()
             self.frame()
             self.update()
+
+        def scene_mesh(self, part_id: str | None) -> dict | None:
+            """The ordinary scene mesh for a part, or None.
+
+            Read-only: scenes are cached and shared, so a caller
+            building clay from this mesh must copy what it bends.
+            Live sculpt clay, when present, stays in
+            live_sculpt_meshes; this is always the undeformed base.
+            """
+            if not self._scene or part_id is None:
+                return None
+            return next((mesh for mesh in self._scene["meshes"]
+                         if mesh["id"] == part_id), None)
 
         def span(self) -> float:
             if self._scene:
@@ -982,7 +1285,8 @@ if QT_AVAILABLE:
             if gl is None:
                 return
             self._paint_gl_scene(gl)
-            if self._live_markers:
+            if (self._live_markers or self._stroke_markers
+                    or self.brush_cursor):
                 self._marker_overlay.update()
 
         def _paint_gl_scene(self, gl) -> None:
@@ -1105,13 +1409,24 @@ if QT_AVAILABLE:
                     gl.glDepthMask(True)
                     gl.glDisable(0x0BE2)
 
-        def _project(self, location):
-            proj, view = self._matrices()
-            point = (proj * view).map(QtGui.QVector3D(
+        def _project(self, location, combined=None):
+            if combined is None:
+                proj, view = self._matrices()
+                combined = proj * view
+            point = combined.map(QtGui.QVector3D(
                 float(location[0]), float(location[1]), float(location[2])))
             return QtCore.QPointF(
                 (point.x() + 1.0) * self.width() / 2.0,
                 (1.0 - point.y()) * self.height() / 2.0), point
+
+        def _pixels_per_cm(self, center) -> float:
+            """Pixels a centimetre at this depth, from the same
+            45 degree lens _matrices draws with."""
+            eye = self.camera_position()
+            depth = math.sqrt(sum((float(center[i]) - eye[i]) ** 2
+                                  for i in range(3))) or 1.0
+            return self.height() / (2.0 * depth
+                                    * math.tan(math.radians(22.5)))
 
         def _place_live_pill(self, point, width, height, placed, points):
             """A small pill near its arrow, clear of the other pills.
@@ -1167,6 +1482,183 @@ if QT_AVAILABLE:
                 min(max(3.0, point.y() - height - 8.0),
                     max(3.0, self.height() - height - 3.0)),
                 width, height)
+
+        def _marker_normal(self, row, center):
+            """The surface normal under a stroke marker, or None.
+
+            A normal the row carries wins. The editor's rows carry
+            none (a stroke remembers only where it landed, and not
+            even which part), so the nearest scene triangle to the
+            point says which surface that was - the point was picked
+            off it. Found once per marker point and cached for this
+            scene, so orbiting never rescans a part; the editor
+            shows at most one marker, and the cache is dropped whole
+            rather than grown past a drag's worth of strokes.
+            """
+            stored = _usable_normal(row.get("normal"))
+            if stored is not None:
+                return stored
+            if not self._scene:
+                return None
+            key = (row.get("part_id"),
+                   tuple(float(v) for v in center))
+            if key not in self._marker_normal_cache:
+                if len(self._marker_normal_cache) >= 64:
+                    self._marker_normal_cache = {}
+                self._marker_normal_cache[key] = _nearest_surface_normal(
+                    self._scene["meshes"], center, row.get("part_id"))
+            return self._marker_normal_cache[key]
+
+        def _draw_stroke_markers(self, painter) -> None:
+            """The chosen stroke, quietly, at its real place.
+
+            The editor clay bends live with the shared sculpt math,
+            so the deformation itself shows every stroke; this is
+            only a thin ring and centre dot (a thin line for a
+            crease) saying which one is chosen. No label: the
+            editor list already names it, and text over the clay
+            was clutter.
+
+            The ring is the brush cursor's own tangent ring, in the
+            surface's plane at the stroke's real radius: a flat
+            screen circle here hung full and round over the
+            background beside the cursor's honest ellipse whenever
+            a stroke sat on a flank. And while the brush cursor's
+            centre is within a few pixels of the marker's - the
+            press that just placed this stroke, above all - the
+            point marker is not drawn at all: the cursor ring and
+            dot already say it, and two rings on one spot said it
+            twice. It comes back as soon as the cursor moves away
+            or off the clay. A crease line is never the cursor's
+            ring, so it always stays.
+            """
+            if not self._stroke_markers:
+                return
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            cursor = self.brush_cursor
+            cursor_point = None
+            if cursor is not None:
+                at, clip = self._project(cursor["at_cm"])
+                if -1.0 <= clip.z() <= 1.0:  # only a ring really drawn
+                    cursor_point = at
+            for row in self._stroke_markers:
+                center = row.get("at_cm") or row.get("from_cm")
+                if not center or len(center) != 3:
+                    continue
+                point, clip = self._project(center)
+                if clip.z() < -1.0 or clip.z() > 1.0:
+                    continue
+                crease = bool(row.get("from_cm") and row.get("to_cm"))
+                if (not crease and cursor_point is not None
+                        and math.hypot(point.x() - cursor_point.x(),
+                                       point.y() - cursor_point.y())
+                        <= 6.0):
+                    continue
+                chosen = bool(row.get("chosen"))
+                color = QtGui.QColor("#f5a623" if chosen else "#e8e4d8")
+                color.setAlpha(200 if chosen else 120)
+                painter.setPen(QtGui.QPen(
+                    color, 1.4 if chosen else 1.0, QtCore.Qt.SolidLine,
+                    QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+                painter.setBrush(QtCore.Qt.NoBrush)
+                if crease:
+                    start, _c = self._project(row["from_cm"])
+                    end, _c = self._project(row["to_cm"])
+                    painter.drawLine(start, end)
+                    point = QtCore.QPointF((start.x() + end.x()) / 2,
+                                           (start.y() + end.y()) / 2)
+                else:
+                    polygon = self._tangent_polygon(
+                        center, self._marker_normal(row, center),
+                        row.get("radius_cm"))
+                    if polygon is not None:
+                        painter.drawPolygon(polygon)
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(color)
+                painter.drawEllipse(point, 2.0, 2.0)
+
+        def _brush_cursor_polygon(self, cursor):
+            """The brush ring on screen (see _tangent_polygon)."""
+            return self._tangent_polygon(cursor["at_cm"],
+                                         cursor.get("normal"),
+                                         cursor["radius_cm"])
+
+        def _tangent_polygon(self, center, normal, radius_cm):
+            """A surface ring on screen: a 48-segment circle of the
+            real radius, lying in the surface's tangent plane and
+            projected point by point, so it foreshortens and sits
+            on the clay as the surface turns away instead of
+            floating as a flat screen circle. The brush cursor and
+            the chosen-stroke marker share this one ring, so the
+            two can never disagree about the surface's tilt.
+
+            Never under 4 px of radius, so a fine brush stays
+            visible (the one place the ring is bigger than the
+            brush), and lifted half a pixel's worth along the
+            normal so it reads as on the surface, not in it. The
+            normal is turned toward the camera first, since a
+            part's winding is not promised to face out; no usable
+            normal at all faces the camera, the old flat ring.
+            None when part of the ring reaches the near plane
+            (zoomed inside a huge brush), where projecting it
+            would throw lines across the screen; the centre dot
+            still marks the point.
+            """
+            eye = self.camera_position()
+            toward = [eye[i] - float(center[i]) for i in range(3)]
+            normal = _usable_normal(normal)
+            if normal is None:
+                normal = toward
+            elif sum(normal[i] * toward[i] for i in range(3)) < 0.0:
+                normal = [-v for v in normal]
+            per_cm = self._pixels_per_cm(center) or 1.0
+            try:
+                radius = float(radius_cm)
+            except (TypeError, ValueError):
+                radius = 0.0
+            if not math.isfinite(radius):
+                radius = 0.0
+            radius = max(radius, 4.0 / per_cm)
+            ring = _tangent_ring_cm(center, normal, radius,
+                                    offset_cm=0.5 / per_cm)
+            ahead = self._view_dir()
+            near = max(0.1, self.distance / 100.0)
+            if any(sum((p[i] - eye[i]) * ahead[i] for i in range(3)) <= near
+                   for p in ring):
+                return None
+            proj, view = self._matrices()
+            combined = proj * view
+            return QtGui.QPolygonF(
+                [self._project(p, combined)[0] for p in ring])
+
+        def _draw_brush_cursor(self, painter) -> None:
+            """One clean ring and centre dot sitting on the clay
+            under the mouse, in the surface's own plane at the
+            real brush radius. No label. A faint dark edge under
+            the amber keeps the ring readable on pale clay without
+            making it heavy."""
+            cursor = self.brush_cursor
+            if cursor is None:
+                return
+            point, clip = self._project(cursor["at_cm"])
+            if clip.z() < -1.0 or clip.z() > 1.0:
+                return
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            painter.setBrush(QtCore.Qt.NoBrush)
+            amber = QtGui.QColor("#f5a623")
+            amber.setAlpha(235)
+            polygon = self._brush_cursor_polygon(cursor)
+            if polygon is not None:
+                edge = QtGui.QColor("#111114")
+                edge.setAlpha(110)
+                for color, width in ((edge, 3.0), (amber, 1.4)):
+                    painter.setPen(QtGui.QPen(
+                        color, width, QtCore.Qt.SolidLine,
+                        QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+                    painter.drawPolygon(polygon)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(amber)
+            painter.drawEllipse(point, 2.0, 2.0)
 
         def _draw_live_markers(self, painter) -> None:
             """Coloured cursors for active tasks, at their real locations.
@@ -1248,14 +1740,19 @@ if QT_AVAILABLE:
             if mesh is None or (self._visible_parts is not None
                                 and mesh["id"] not in self._visible_parts):
                 return
+            if mesh["id"] in self._live_sculpt_meshes:
+                # No wireframe over live clay, in the editor or in
+                # Statue: subdivided clay in LINE mode is a dense
+                # amber net that hides the sculpt it is meant to
+                # point at. The chosen part is already said by the
+                # control that chose it - the editor combo and the
+                # brush cursor on its surface.
+                return
             r, g, b = _selection_rgb()
             gl.glDisable(0x0B50)  # LIGHTING off for the outline
             gl.glColor3f(r, g, b)
             gl.glPolygonMode(0x0408, 0x0001)  # FRONT_AND_BACK, LINE
-            clay = self._live_sculpt_meshes.get(mesh["id"])
-            if clay is not None:
-                self._draw_indexed_clay(gl, clay)
-            elif mesh.get("index_bytes") is not None:
+            if mesh.get("index_bytes") is not None:
                 self._draw_indexed_clay(gl, mesh)
             else:
                 gl.glBegin(0x0004)  # TRIANGLES
@@ -1269,6 +1766,16 @@ if QT_AVAILABLE:
 
         # -- mouse -------------------------------------------------------
         def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+            if (self._brush_mode
+                    and event.button() == QtCore.Qt.LeftButton):
+                self._brush_down = True
+                pos = event.position().toPoint()
+                hit = self.pick_surface(pos.x(), pos.y(), self._brush_part)
+                self._brush_pick_pos = pos
+                self._set_brush_cursor(hit)
+                self.brushPressed.emit(hit)
+                super().mousePressEvent(event)
+                return
             self._drag_button = event.button()
             self._drag_pos = event.position().toPoint()
             self._press_pos = event.position().toPoint()
@@ -1276,7 +1783,30 @@ if QT_AVAILABLE:
 
         def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
             pos = event.position().toPoint()
+            if self._brush_mode and self._brush_down:
+                # One pick per move: the ring and the drag share it.
+                hit = self.pick_surface(pos.x(), pos.y(), self._brush_part)
+                self._brush_pick_pos = pos
+                self._set_brush_cursor(hit)
+                self.brushDragged.emit(hit)
+                super().mouseMoveEvent(event)
+                return
             if self._drag_pos is None:
+                if self._brush_mode:
+                    # The brush ring follows the clay under the
+                    # mouse, re-picked only after 4+ px (the same
+                    # throttle as hover; a pick walks the part's
+                    # triangles in Python). A miss clears the ring.
+                    # No hover pick as well: one pick per move, and
+                    # the ring is the feedback that matters here.
+                    if (self._brush_pick_pos is None
+                            or abs(pos.x() - self._brush_pick_pos.x())
+                            + abs(pos.y() - self._brush_pick_pos.y()) >= 4):
+                        self._brush_pick_pos = pos
+                        self._set_brush_cursor(self.pick_surface(
+                            pos.x(), pos.y(), self._brush_part))
+                    super().mouseMoveEvent(event)
+                    return
                 # Hover (no button held): re-pick only after 4+ px.
                 if (self._last_pick_pos is None
                         or abs(pos.x() - self._last_pick_pos.x())
@@ -1288,6 +1818,10 @@ if QT_AVAILABLE:
                         self.partHovered.emit(hovered or "")
                 super().mouseMoveEvent(event)
                 return
+            # Orbit or pan: the camera is moving, so a ring pinned
+            # to where the clay was would lie. It returns on the
+            # next plain move.
+            self._clear_brush_cursor()
             dx, dy = pos.x() - self._drag_pos.x(), pos.y() - self._drag_pos.y()
             self._drag_pos = pos
             if self._drag_button == QtCore.Qt.LeftButton:
@@ -1300,6 +1834,16 @@ if QT_AVAILABLE:
             super().mouseMoveEvent(event)
 
         def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+            if (self._brush_mode and self._brush_down
+                    and event.button() == QtCore.Qt.LeftButton):
+                self._brush_down = False
+                pos = event.position().toPoint()
+                hit = self.pick_surface(pos.x(), pos.y(), self._brush_part)
+                self._brush_pick_pos = pos
+                self._set_brush_cursor(hit)
+                self.brushReleased.emit(hit)
+                super().mouseReleaseEvent(event)
+                return
             if (event.button() == QtCore.Qt.LeftButton
                     and self._press_pos is not None
                     and self._drag_pos is not None):
@@ -1333,7 +1877,14 @@ if QT_AVAILABLE:
                     self.partDoubleClicked.emit(part)
             super().mouseDoubleClickEvent(event)
 
+        def leaveEvent(self, event) -> None:  # noqa: N802 - Qt naming
+            self._clear_brush_cursor()
+            super().leaveEvent(event)
+
         def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+            # Zooming moves the clay under a still mouse; the ring
+            # returns, correctly placed, on the next move.
+            self._clear_brush_cursor()
             steps = event.angleDelta().y() / 120.0
             if steps:
                 self.distance *= 1.1 ** (-steps)
@@ -1441,6 +1992,7 @@ if QT_AVAILABLE:
                     ("render", "box", "Render"),
                     ("character", "user", "Character Studio"),
                     ("statue", "layers", "Statue Stages"),
+                    ("editor", "pencil", "Settings and Brush"),
                     ("images", "image", "Images"),
                     ("library", "library", "Library"),
                     ("recipes", "copy", "Recipes"),
@@ -1709,6 +2261,7 @@ if QT_AVAILABLE:
                     ("jobs", "Jobs"), ("render", "Render"),
                     ("character", "Character Studio"),
                     ("statue", "Statue Stages"),
+                    ("editor", "Settings and Brush"),
                     ("images", "Images"), ("library", "Library"),
                     ("recipes", "Recipes"), ("addons", "Blender Add-ons"),
                     ("settings", "Settings")):
@@ -1775,6 +2328,10 @@ if QT_AVAILABLE:
                     from .qtstatue import StatueStagesWindow
 
                     window = StatueStagesWindow(self, self.workspace)
+                elif name == "editor":
+                    from .qteditor import SceneEditorWindow
+
+                    window = SceneEditorWindow(self, self.workspace)
                 elif name == "images":
                     window = ImagesWindow(self, self.workspace)
                 elif name == "library":
@@ -1792,7 +2349,7 @@ if QT_AVAILABLE:
                 else:
                     return
                 self._child_windows[name] = window
-            if name in ("render", "character", "statue"):
+            if name in ("render", "character", "statue", "editor"):
                 window.set_job(self._selected)
             else:
                 refresh = getattr(window, "refresh", None)
