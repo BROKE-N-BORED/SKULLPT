@@ -339,6 +339,57 @@ class Job:
             self.transition("awaiting_approval", reason="description edited")
         return self.state
 
+    def edit_statue_stages(self, enabled: bool,
+                           assignments: dict | None = None) -> str:
+        """Turn statue stages on or off and assign written parts.
+
+        This is a description edit, so it follows the same rules as
+        part and character edits: validate first, snapshot the old
+        description, and send an approved job back through the plan
+        gate. Unassigned parts stay anatomy. Stage attempts already
+        on disk are not deleted; statue_stages.py marks them stale
+        when the approved description no longer matches.
+        """
+        if self.state in ("building", "checking"):
+            raise GateError(f"cannot edit a job that is {self.state!r} - "
+                            "wait for the build to finish first")
+        if self.state == "filed":
+            raise GateError("cannot edit a filed job - it lives in the "
+                            "Library now; duplicate it to change it")
+        desc = self.load_description()
+        if desc.get("kind") != "scene":
+            raise ValueError("Statue stages need a scene job. Choose a "
+                             "scene, or duplicate this work as one.")
+        desc["statue_stages"] = bool(enabled)
+        assignments = assignments or {}
+        known = {part.get("id") for part in desc.get("parts", [])}
+        unknown = sorted(set(assignments) - known)
+        if unknown:
+            raise ValueError(f"unknown part(s): {', '.join(unknown)}")
+        for part in desc.get("parts", []):
+            if part.get("id") in assignments:
+                stage = assignments[part["id"]]
+                if stage == "anatomy":
+                    # Anatomy is the old, unmarked meaning. Removing
+                    # the field keeps old descriptions old.
+                    part.pop("stage", None)
+                else:
+                    part["stage"] = stage
+        problems = desc_mod.validate(desc)
+        if problems:
+            raise desc_mod.DescriptionError(
+                "that edit would break the description:\n- "
+                + "\n- ".join(problems))
+        self.snapshot_description("description.before-statue-stages-edit.json")
+        desc_mod.dump(desc, self.desc_path)
+        self.log("statue_stages_edited", enabled=bool(enabled),
+                 assignments=assignments)
+        if self.state not in ("draft", "awaiting_approval"):
+            self._state.pop("failure", None)
+            self._save()
+            self.transition("awaiting_approval", reason="description edited")
+        return self.state
+
 
 def recover_stale_jobs(workspace: str | Path) -> list[str]:
     """Jobs left in `building`/`checking` by a crash or a closed Bench

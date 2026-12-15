@@ -87,10 +87,10 @@ class VersionTests(unittest.TestCase):
     def test_version_is_114(self):
         from skullpt import __version__
 
-        self.assertEqual(__version__, "1.18")
-        self.assertIn("v1.18", (ROOT / "README.md").read_text())
-        self.assertIn("## v1.18", (ROOT / "CHANGELOG.md").read_text())
-        self.assertIn("v1.18", (ROOT / "DESIGN.md").read_text())
+        self.assertEqual(__version__, "1.19")
+        self.assertIn("v1.19", (ROOT / "README.md").read_text())
+        self.assertIn("## v1.19", (ROOT / "CHANGELOG.md").read_text())
+        self.assertIn("v1.19", (ROOT / "DESIGN.md").read_text())
 
 
 # ------------------------------------------------------------------ A3
@@ -374,7 +374,9 @@ class _QtCase(unittest.TestCase):
 
 
 class A1RenderPanelTests(_QtCase):
-    """A1: the loaded Render panel scrolls, and its text is whole."""
+    """A1: the loaded Render panel never squeezes its text. Its
+    Parts, Renders, and Settings tabs each keep a contained scroll
+    safety net, and all three fit at 1366x768."""
 
     def _render(self, job_name: str | None = None):
         from skullpt import qtwindows
@@ -389,14 +391,24 @@ class A1RenderPanelTests(_QtCase):
             self._pump(200)
         return window
 
-    def test_loaded_panel_scrolls(self):
+    def test_loaded_panel_tabs_fit_without_scrolling(self):
+        from PySide6 import QtWidgets
+
         job = _job(self.ws)
         window = self._render(job.dir.name)
-        scroll = window._right_scroll
-        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
-        self.assertGreater(
-            scroll.widget().sizeHint().height(),
-            scroll.viewport().height())
+        tabs = window._panel_tabs
+        self.assertEqual(
+            [tabs.tabText(i) for i in range(tabs.count())],
+            ["Parts", "Renders", "Settings"])
+        for index in range(tabs.count()):
+            tabs.setCurrentIndex(index)
+            self._pump(100)
+            scroll = tabs.widget(index)
+            self.assertIsInstance(scroll, QtWidgets.QScrollArea)
+            self.assertEqual(scroll.verticalScrollBar().maximum(), 0,
+                             tabs.tabText(index))
+            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0,
+                             tabs.tabText(index))
 
     def test_loaded_panel_text_is_not_squeezed(self):
         job = _job(self.ws)

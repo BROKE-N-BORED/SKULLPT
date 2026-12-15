@@ -69,6 +69,19 @@ def part_box(part: dict, index: int) -> dict:
         "profile": part.get("profile_cm"),
         "path": part.get("path_cm"),
         "radius": part.get("radius_cm"),
+        # Car-body vocabulary (v1.19): the render window's preview
+        # geometry reads the same taper/flip the exporter does.
+        "taper": part.get("taper"),
+        "flip_x": part.get("flip_x"),
+        # Statue surround vocabulary: the preview generates the
+        # same shard or swirl mesh Blender receives.
+        "stage": part.get("stage", "anatomy"),
+        "sides": part.get("sides"),
+        "lean_cm": part.get("lean_cm"),
+        "twist_deg": part.get("twist_deg"),
+        "turns": part.get("turns"),
+        "radius_cm": part.get("radius_cm"),
+        "clockwise": part.get("clockwise"),
     }
 
 

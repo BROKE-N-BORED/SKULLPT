@@ -10,6 +10,9 @@ evaluated meshes) plus LOD and collision exports; this gate judges them:
   - LOD1 + LOD2 exports landed
   - a collision export landed (UCX_ boxes, Unreal's naming convention)
   - every part id is a clean engine-safe name (lowercase, digits, _)
+  - when parts carry physics blocks (P2-14): the physics stage ran,
+    its extras are verified inside the GLB, and a declared
+    physics_expect assembly mass is within tolerance
 
 The gate is a report, not a vibe: each line is a fact read from the files
 the build actually produced.
@@ -76,5 +79,56 @@ def run_gate(desc: dict, out_dir: str | Path, outputs: list[str]) -> dict:
                    "detail": f"ids that are not lowercase_engine_safe: {bad_names}" if bad_names
                              else "all part ids are engine-safe"})
 
-    return {"ok": all(c["ok"] for c in checks), "checks": checks,
-            "total_tris": (stats or {}).get("total_tris")}
+    # Physical properties (P2-14): when any part carries a physics
+    # block, the physics stage must have run - its report lists the
+    # parts with no physics data (a coverage fact, not a failure:
+    # the block is optional per part), the GLB itself is read back
+    # to prove the extras landed, and a description that declares
+    # physics_expect gets its assembly mass judged for real.
+    physics_summary = None
+    if any(isinstance(p.get("physics"), dict) for p in expand_parts(desc)):
+        from . import physics as physics_mod
+
+        stage = None
+        report_path = out / f"{slug}.physics.json"
+        if report_path.exists():
+            try:
+                stage = json.loads(report_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                stage = None
+        if stage is None:
+            checks.append({"check": "physics_stage", "ok": False,
+                           "detail": "parts carry physics blocks but no "
+                                     f"{slug}.physics.json landed - the "
+                                     "physics stage did not run"})
+        else:
+            physics_summary = stage.get("assembly")
+            no_data = stage.get("no_physics", [])
+            checks.append({"check": "physics_coverage", "ok": True,
+                           "detail": f"parts with no physics data: {no_data}" if no_data
+                                     else "every part carries physics data"})
+            landed = physics_mod.read_glb_extras(out / f"{slug}.glb") \
+                if (out / f"{slug}.glb").exists() else {}
+            missing_extras = [pid for pid in stage.get("parts", {})
+                              if "physics" not in (landed.get(pid) or {})]
+            checks.append({"check": "physics_extras", "ok": not missing_extras,
+                           "detail": f"parts whose GLB node carries no physics extras: {missing_extras}"
+                                     if missing_extras
+                                     else "physics extras verified in the GLB"})
+            expect = desc.get("physics_expect") or {}
+            if expect.get("total_mass_kg"):
+                total = (stage.get("assembly") or {}).get("total_mass_kg")
+                tol_pct = float(expect.get("tolerance_pct", 10))
+                ok = total is not None and \
+                    abs(total - expect["total_mass_kg"]) <= \
+                    expect["total_mass_kg"] * tol_pct / 100.0
+                checks.append({"check": "assembly_mass", "ok": ok,
+                               "detail": f"assembly {total} kg vs expected "
+                                         f"{expect['total_mass_kg']} kg "
+                                         f"+/-{tol_pct:g}%"})
+
+    result = {"ok": all(c["ok"] for c in checks), "checks": checks,
+              "total_tris": (stats or {}).get("total_tris")}
+    if physics_summary is not None:
+        result["physics"] = physics_summary
+    return result

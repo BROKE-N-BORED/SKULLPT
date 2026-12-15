@@ -245,7 +245,7 @@ A Description File is JSON: {"name": str, "kind": "scene", "summary": str,
 "parts": [...], "constraints": [...], "budget": {"max_tris": int, "preview_px": 640},
 "rubric": [str, ...], "style": {"surface": "#241d16", "accent": "#e0a458", "text": "#f2ede4"}}.
 Each part: {"id": lowercase_snake, "type": str, "shape": one of
-box|cylinder|sphere|extrude|lathe|tube, "position_cm": [x, y, base_z],
+box|cylinder|sphere|extrude|lathe|tube|shard|swirl, "position_cm": [x, y, base_z],
 "size_cm": [width, depth, height], "material": one of wood|dark_wood|maple|
 mahogany|cream|plastic_black|metal|black_metal|chrome|gold|brass|glass|
 leather|stone|paper, or a material object {"family": one of wood|
@@ -275,9 +275,18 @@ Constraints: {"type": "on_ground", "part": id} or
 {"type": "sits_on", "part": id, "on": support_id} - a part's base_z must
 equal its support's base_z + height. Include a floor part
 {"id": "floor", "type": "floor", "shape": "box"} under everything.
+shard is a faceted tapered crystal or rock point from position_cm and
+size_cm, with optional "sides", "lean_cm": [x, y], and "twist_deg".
+swirl is a tapered spiral mass from position_cm and size_cm, with
+optional "turns", "radius_cm", and "clockwise".
 Optional per part: "repeat": {"count": n, "step_cm": [dx, dy, dz]},
 "mirror": {"axis": "x", "at_cm": n}, "bevel_cm": n, "texture":
 wood_grain|brushed_metal|worn_leather|none.
+Only when the request asks for a statue built in judged stages, set
+top-level "statue_stages": true and mark parts "stage":
+anatomy|detail|effects. Anatomy is the main form, detail is subject
+geometry added next, and effects are surround pieces. Do not add a
+display base or floor for a statue-stages job; Presentation adds the base.
 For kind "character" the description is different: the human comes
 from a "character" block, not from parts (parts may be empty, for
 props only). "character": {"gender": 0.0-1.0, "age": 0.0-1.0,

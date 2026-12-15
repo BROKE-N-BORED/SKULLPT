@@ -692,7 +692,7 @@ class QtCharacterWindowTests(_QtCase):
                       if btn.toolTip())
         self.assertEqual(tips, ["Character Studio", "How to Use",
                                 "Images", "Jobs", "Library", "Recipes",
-                                "Render", "Settings"])
+                                "Render", "Settings", "Statue Stages"])
 
     def test_character_window_opens_with_its_controls(self):
         from skullpt import qtwindows

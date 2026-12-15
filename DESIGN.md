@@ -31,6 +31,9 @@ colors:
   # v1.18 reuses these tokens unchanged too: its one new window
   # (Blender Add-ons) is built from the same cards, buttons, and
   # muted notes as the Setup check and the other windows.
+  # v1.19 reuses these tokens unchanged too: its car-body shapes
+  # are geometry vocabulary, not chrome - no new window, no new
+  # colour, the same cards and buttons throughout.
 
 typography:
   ui:
@@ -89,22 +92,28 @@ disagree, this file wins and the code is wrong.
 
 ## Overview
 
-SKULLPT is a workshop, not a dashboard. The Bench is ten windows,
+SKULLPT is a workshop, not a dashboard. The Bench is eleven windows,
 one per job (U1): Jobs is home (bento job cards, chat, status bar);
 Render holds the 3D viewport full size; Images is the native picture
-picker; Library is the filed assets; Settings holds engines and the
-Hugging Face token; Character Studio shapes a rigged human; Recipes
-lists the templates; Blender Add-ons manages the add-ons installed
-into Blender; Help explains the windows; the Setup check
-runs at first launch. A left icon rail (24px bone icons) and the
-menu bar move between them.
+picker; Library is the filed assets; Settings separates Engines,
+Keys, Render, and Workspace into tabs; Character Studio shapes a
+rigged human; Statue Stages shows one locked, open, waiting, stale,
+or kept stage at a time, with Live work and Final render views,
+real backend activity, and part assignment in its own tab;
+Recipes lists the templates; Blender Add-ons manages
+the add-ons installed into Blender; Help explains the windows; the
+Setup check runs at first launch. A left icon rail (24px bone
+icons) and the menu bar move between them.
 
 The voice is bone and amber on warm near-black: the skull in the
 icon, the amber crack in it. Amber is the ONLY chromatic accent,
 used as scarcely as Cursor uses orange: primary actions, the
 approved state, the selected card's border, the selection outline in
-the viewport. Everything else is bone, body, and muted tones on
-canvas. No drop shadows anywhere; hairlines and surface contrast
+the viewport. The one functional exception is live statue work:
+small lane colours identify the real Blender geometry, Blender render,
+checks, critic, and Library tasks in the viewport and Activity list.
+They are measurements, not decoration, and disappear when no task is
+active. Everything else is bone, body, and muted tones on canvas. No drop shadows anywhere; hairlines and surface contrast
 carry elevation.
 
 The bar: a child could pick it up and use it (toy test, U34); it
@@ -208,11 +217,19 @@ in `skullpt/fonts/OFL-Inter.txt` and `OFL-JetBrainsMono.txt`).
   grid of job cards (3 columns, 8px gaps) plus engine, latest
   render, and could-not-read tiles; selected-job strip at the
   bottom; chat panel on the right.
-- Render: viewport takes the left two thirds; parts list, part
-  editor, and renders strip on the right third, which scrolls
-  (v1.14, A1): the panel holds more than fits on the screen, and
+- Render: viewport takes the left two thirds; the right third has
+  Parts, Renders, and Settings tabs. Parts keeps the parts list
+  with its editor, Renders holds only the render thumbnails, and
+  Settings holds this job's render settings and bake action. Each
+  tab has a contained scroll safety net for smaller windows, and
   its content is sized to fit its viewport width, so nothing
   slides off the right edge.
+- Settings: Engines, Keys, Render, and Workspace tabs. Engines is
+  status plus the Setup check; Keys is Gemini, Groq, and Hugging
+  Face; Render is the workspace render defaults plus the build
+  check; Workspace is the folder plus backup. A tab may scroll
+  inside itself on a smaller window, but unrelated settings never
+  return to one window-wide scroll.
 - Character Studio: status note on top; character-job picker and
   new-character row; a scrolling form of 11 macro sliders (0-100%
   with live value labels), a skin picker with a 96px thumbnail,

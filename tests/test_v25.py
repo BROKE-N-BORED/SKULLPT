@@ -100,10 +100,10 @@ class VersionTests(unittest.TestCase):
     def test_version_is_115(self):
         from skullpt import __version__
 
-        self.assertEqual(__version__, "1.18")
-        self.assertIn("v1.18", (ROOT / "README.md").read_text())
-        self.assertIn("## v1.18", (ROOT / "CHANGELOG.md").read_text())
-        self.assertIn("v1.18", (ROOT / "DESIGN.md").read_text())
+        self.assertEqual(__version__, "1.19")
+        self.assertIn("v1.19", (ROOT / "README.md").read_text())
+        self.assertIn("## v1.19", (ROOT / "CHANGELOG.md").read_text())
+        self.assertIn("v1.19", (ROOT / "DESIGN.md").read_text())
 
 
 # ----------------------------------------------------------------- A20
@@ -1227,7 +1227,7 @@ class A34MenuBarTests(_QtCase):
         entries = [action.text() for action in
                    menus["Windows"].actions()]
         self.assertEqual(entries, ["Jobs", "Render", "Character Studio",
-                                   "Images", "Library", "Recipes",
+                                   "Statue Stages", "Images", "Library", "Recipes",
                                    "Blender Add-ons", "Settings"])
 
 

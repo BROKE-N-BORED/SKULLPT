@@ -1,4 +1,4 @@
-# SKULLPT - v1.18
+# SKULLPT - v1.19
 
 A standalone design & asset workshop. Plain language in, real files out:
 detailed UI components, websites, graphics, characters, and small 3D scenes,
@@ -438,7 +438,7 @@ menu (or the `skullpt` command). The terminal way, for reference:
 
     python3 -m skullpt bench ~/design-shell-workspace
 
-The Bench is ten windows where the workshop lives: a real Linux
+The Bench is eleven windows where the workshop lives: a real Linux
 desktop app (Qt/PySide6), not a web page, no browser involved. (The
 old web Bench was removed in v1.9.) Needs PySide6; `install.sh`
 installs it into the shell's private `.venv`, and the Bench says
@@ -457,8 +457,9 @@ plainly if it is missing (re-run the installer).
   to pan, scroll to zoom. **Frame** fits the whole scene; the camera
   dropdown jumps to a named scene camera; **Save camera** stores the
   current view into the job's description, so it travels with the
-  asset. Renders sit under the viewport (double-click one to open
-  it).
+  asset. The side panel has **Parts**, **Renders**, and
+  **Settings** tabs; renders sit in the Renders tab (click one to
+  open it).
 - **Character Studio** - shapes a rigged human with MPFB2 inside
   Blender (v1.7). The form works before the studio is installed;
   only the skin picker waits for the skins to arrive (v1.10).
@@ -470,9 +471,10 @@ plainly if it is missing (re-run the installer).
 - **Blender Add-ons** - the add-ons you installed into Blender:
   install one from a downloaded file, switch it on or off,
   update it, or remove it (v1.18, see Blender add-ons below).
-- **Settings** - keys and the Hugging Face token (checked against
-  Hugging Face before it is saved, v1.10), render defaults,
-  workspace backup, update check.
+- **Settings** - four tabs: **Engines** (status and the Setup
+  check), **Keys** (Gemini, Groq, and the Hugging Face token, each
+  checked before it is saved), **Render** (render defaults and the
+  build check), and **Workspace** (the folder and backup).
 - **Help** - what each window does, in plain words.
 - **Setup check** - runs at first launch: Blender, the image engine,
   Character Studio, Ollama, and what is missing, with an installer
@@ -604,6 +606,62 @@ there). The first real mesh happens on a machine with a token.
   Bench cannot read are listed with their reasons ("Couldn't read")
   instead of silently vanishing. The unauthorized skull example is
   gated in code — the Bench never offers it.
+
+## Unreleased - statue stages
+
+A scene can be built in five judged passes instead of one shot.
+Open **Statue Stages**, assign written parts to anatomy, detail, or
+effects in **Part stages**, save, and approve the description. The
+rail then opens one stage at a time: clay Anatomy, clay Detail, clay
+Effects, real-material Color, and Presentation on a round display
+base. Every attempt has its own folder and snapshot beside the job.
+Keep unlocks the next stage; Redo preserves old attempts and marks
+dependent later work stale. Keeping Presentation files the model,
+all kept snapshots, and front, side, back, and close-up renders into
+the Library.
+
+In a Description File, `statue_stages: true` turns the flow on and a
+part may carry `stage: anatomy|detail|effects`. No stage means
+anatomy, so old descriptions keep their meaning. Two real surround
+shapes join the vocabulary: `shard` is a faceted tapered point with
+optional `sides`, `lean_cm`, and `twist_deg`; `swirl` is a tapered
+spiral mass with optional `turns`, `radius_cm`, and `clockwise`.
+Blender, the viewport, and the budget estimate use the same generated
+mesh. Imported and cloud meshes cannot be split into part stages yet.
+This is local unreleased work; the version remains 1.19.
+
+While a stage builds, **Live work** shows the native viewport and the
+real backend activity. Parts appear only after Blender confirms each
+part task. Coloured cursors mark only active spatial tasks at their
+real locations; checks and the critic stay in Activity because they
+have no honest place in the model. Blender geometry and rendering are
+sequential, so SKULLPT does not invent simultaneous workers. You can
+orbit, pan, and zoom during the build. **Final render** remains the
+saved judgement snapshot. Each attempt keeps `live-events.jsonl`, so
+reopening shows the last truthful state instead of replaying an
+animation.
+
+## v1.19 - car-body shapes (C1-C5)
+
+The shape vocabulary grows the pieces a car body needs (the v2
+Mustang job proved boxes and ellipsoids cannot say "car"):
+
+- `profile` — a side silhouette swept along the width:
+  `profile_cm` is a list of [x, z] points (x along the part, z
+  up), `size_cm` is [x span, width, z span], and an optional
+  `taper: [near, far]` narrows or swells the far side around the
+  profile's centroid. Body sides, greenhouses, fenders.
+- `subtract` — boolean cutters on any part: box, cylinder, or
+  profile cutters positioned in scene cm, cut out of the part
+  during the build. Wheel arches and grille openings are real
+  cuts, not gaps faked with segments. Cutters ride their part
+  through repeat and mirror.
+- `wedge` — a triangular prism from `size_cm` alone (the high
+  edge stands at +X; `flip_x` swaps it): splitters, spoiler
+  blades, hood power domes.
+- `bevel_cm` now applies to every shape, not just box/extrude —
+  a bevel written on a cylinder or lathe part used to be
+  silently dropped.
 
 ## v1.18 - the Blender add-on manager (F1-F6)
 

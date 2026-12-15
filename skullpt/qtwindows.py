@@ -110,6 +110,46 @@ class _GeometryWindow(QtWidgets.QMainWindow):
         super().closeEvent(event)
 
 
+def _scroll_tab(object_name: str, *, margin: int = 12,
+                spacing: int = 12, max_width: int | None = None):
+    """One tab page with its own contained scroll area.
+
+    At Joshua's 1366x768 size the compartmentalized pages are meant
+    to fit without scrolling. The scroll area is still the S6 safety
+    net for a smaller saved window: overflow stays inside the tab
+    that owns it instead of turning the whole window back into one
+    long pile. Horizontal scrolling stays off, so controls cannot
+    slide unseen off the right edge.
+
+    Returns (page, layout), where page is what QTabWidget receives.
+    """
+    content = QtWidgets.QWidget()
+    content.setObjectName(f"{object_name}Content")
+    if max_width is not None:
+        content.setMaximumWidth(max_width)
+    layout = QtWidgets.QVBoxLayout(content)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(spacing)
+
+    holder = QtWidgets.QWidget()
+    outer = QtWidgets.QHBoxLayout(holder)
+    outer.setContentsMargins(margin, margin, margin, margin)
+    outer.setSpacing(0)
+    if max_width is not None:
+        outer.addStretch(1)
+    outer.addWidget(content, 4 if max_width is not None else 1)
+    if max_width is not None:
+        outer.addStretch(1)
+
+    scroll = QtWidgets.QScrollArea()
+    scroll.setObjectName(object_name)
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(holder)
+    scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+    scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+    return scroll, layout
+
+
 # ------------------------------------------------------- background calls
 
 class _BackgroundCall(QtCore.QObject):
@@ -1189,13 +1229,21 @@ class RenderWindow(_GeometryWindow):
         left.addLayout(camera_row)
         main.addLayout(left, 3)
 
-        # The right panel scrolls (v1.14, A1): with a job loaded it
-        # holds more than fits on his screen, and without a scroll
-        # area Qt squeezed the input rows below their font height so
-        # their text was half-clipped and unreadable. Every other
-        # window already scrolled; Render did not.
-        right_holder = QtWidgets.QWidget()
-        right = QtWidgets.QVBoxLayout(right_holder)
+        # The right panel is compartmentalized into Parts, Renders,
+        # and Settings. It used to stack the parts list, part
+        # editor, renders, render settings, and bake action in one
+        # 974 px scroll in a 752 px viewport at 1366x768. Each tab
+        # keeps the v1.14 A1 scroll safety net for smaller windows,
+        # contained in that tab, so input rows are never squeezed
+        # below their font height.
+        self._panel_tabs = QtWidgets.QTabWidget()
+        self._panel_tabs.setObjectName("renderPanelTabs")
+        self._panel_tabs.setAccessibleName("Render panel")
+        parts_page, right = _scroll_tab(
+            "renderPartsTab", margin=10, spacing=8)
+        # Kept as the old test hook: this is now the Parts tab's
+        # contained scroll area, not a scroll for the whole panel.
+        self._right_scroll = parts_page
         parts_title = QtWidgets.QLabel("Parts")
         parts_title.setObjectName("heading")
         right.addWidget(parts_title)
@@ -1286,16 +1334,28 @@ class RenderWindow(_GeometryWindow):
         self._preview_label.setWordWrap(True)
         self._preview_label.setVisible(False)
         right.addWidget(self._preview_label)
+
+        renders_page, renders_layout = _scroll_tab(
+            "renderRendersTab", margin=10, spacing=8)
         renders_title = QtWidgets.QLabel("Renders")
         renders_title.setObjectName("heading")
-        right.addWidget(renders_title)
+        renders_layout.addWidget(renders_title)
+        self._renders_empty = QtWidgets.QLabel(
+            "No renders yet. Build a job to see its renders here.")
+        self._renders_empty.setObjectName("muted")
+        self._renders_empty.setWordWrap(True)
+        renders_layout.addWidget(self._renders_empty)
         # A grid, three across (v1.14, A1/A11): six 96 px thumbnails
         # in one row would force the panel 600 px wide.
         self._renders_row = QtWidgets.QGridLayout()
-        right.addLayout(self._renders_row)
+        renders_layout.addLayout(self._renders_row)
+        renders_layout.addStretch(1)
+
+        settings_page, settings_layout = _scroll_tab(
+            "renderSettingsTab", margin=10, spacing=8)
         render_title = QtWidgets.QLabel("Render settings")
         render_title.setObjectName("heading")
-        right.addWidget(render_title)
+        settings_layout.addWidget(render_title)
         render_form = QtWidgets.QFormLayout()
         self._engine_combo = QtWidgets.QComboBox()
         # Narrow by design (v1.14, A1/A11): a combo's minimum width
@@ -1327,34 +1387,32 @@ class RenderWindow(_GeometryWindow):
         self._tier_combo.addItem("Balanced (the full recipe)", "balanced")
         self._tier_combo.addItem("Final (extra detail, 1024 bakes)", "final")
         render_form.addRow("Material quality", self._tier_combo)
-        right.addLayout(render_form)
+        settings_layout.addLayout(render_form)
         self._save_render_btn = QtWidgets.QPushButton("Save render settings")
         self._save_render_btn.setEnabled(False)
         self._save_render_btn.clicked.connect(self._save_render_settings)
-        right.addWidget(self._save_render_btn)
+        settings_layout.addWidget(self._save_render_btn)
         self._settings_note = QtWidgets.QLabel(
             "These are this job's own settings. Changing them does not "
             "send the job back for approval.")
         self._settings_note.setWordWrap(True)
-        right.addWidget(self._settings_note)
+        settings_layout.addWidget(self._settings_note)
         self._bake_btn = QtWidgets.QPushButton("Bake PBR maps")
         self._bake_btn.setEnabled(False)
         self._bake_btn.clicked.connect(self._bake_maps)
-        right.addWidget(self._bake_btn)
+        settings_layout.addWidget(self._bake_btn)
         bake_note = QtWidgets.QLabel(
             "Bakes each material into colour, roughness, normal and "
             "height maps in the job's output folder. The job must be "
             "built first. Glass does not bake.")
         bake_note.setWordWrap(True)
-        right.addWidget(bake_note)
-        right.addStretch(1)
-        self._right_scroll = QtWidgets.QScrollArea()
-        self._right_scroll.setWidgetResizable(True)
-        self._right_scroll.setWidget(right_holder)
-        self._right_scroll.setHorizontalScrollBarPolicy(
-            QtCore.Qt.ScrollBarAlwaysOff)
-        self._right_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        main.addWidget(self._right_scroll, 1)
+        settings_layout.addWidget(bake_note)
+        settings_layout.addStretch(1)
+
+        self._panel_tabs.addTab(parts_page, "Parts")
+        self._panel_tabs.addTab(renders_page, "Renders")
+        self._panel_tabs.addTab(settings_page, "Settings")
+        main.addWidget(self._panel_tabs, 1)
 
         self._update_legend()
         # Nothing is selected yet, so the editor starts blank and
@@ -1505,6 +1563,7 @@ class RenderWindow(_GeometryWindow):
             item = self._renders_row.takeAt(0)
             if item.widget() is not None:
                 item.widget().deleteLater()
+        self._renders_empty.setVisible(True)
 
     def _load_renders(self, job: Job) -> None:
         if not job.output_dir.exists():
@@ -1525,6 +1584,7 @@ class RenderWindow(_GeometryWindow):
                     QtCore.QUrl.fromLocalFile(p)))
             self._renders_row.addWidget(label, shown // 3, shown % 3)
             shown += 1
+        self._renders_empty.setVisible(shown == 0)
 
     def _goto_camera(self, camera: dict) -> None:
         position = camera.get("position_cm")
@@ -1559,6 +1619,10 @@ class RenderWindow(_GeometryWindow):
             self._hover_label.setText("Hovering: nothing")
 
     def _on_part_selected(self, part_id: str) -> None:
+        # Picking a part in the viewport means editing that part, so
+        # bring its editor forward instead of leaving it hidden in
+        # another tab.
+        self._panel_tabs.setCurrentIndex(0)
         self._select_part(part_id)
 
     def _on_list_part(self, item) -> None:
@@ -1824,6 +1888,7 @@ class RenderWindow(_GeometryWindow):
 
     def _on_part_double_clicked(self, part_id: str) -> None:
         """Double-click opens the Material Dial (v1.11, M3)."""
+        self._panel_tabs.setCurrentIndex(0)
         self._select_part(part_id)
         self._open_dial()
 
@@ -3246,9 +3311,9 @@ _ENGINE_LABELS = {
     "character_studio": "Character Studio (MPFB2 and its skins)",
 }
 
-# v1.8: every fix is in-app: the Setup check, the installer, or a
-# key section below. No fix text points at the terminal, an
-# environment variable, or a manual download.
+# v1.8: every fix is in-app: the Setup check, the installer, or
+# the Keys tab. No fix text points at the terminal, an environment
+# variable, or a manual download.
 _ENGINE_FIXES = {
     "blender": "Use the Setup check to install it, or re-run the "
                "SKULLPT installer.",
@@ -3256,21 +3321,22 @@ _ENGINE_FIXES = {
                     "SKULLPT installer.",
     "image_model": "Use the Setup check to download it, or re-run the "
                    "SKULLPT installer.",
-    "gemini_key": "Paste your Gemini key below and save it.",
-    "groq_key": "Paste your Groq key below and save it.",
+    "gemini_key": "Open the Keys tab, paste your Gemini key, and "
+                  "save it.",
+    "groq_key": "Open the Keys tab, paste your Groq key, and save it.",
     "ollama": "Use the Setup check to install it, or to pull the "
               "local model.",
-    "hf_token": "Save a Hugging Face token below to turn photos "
-                "into meshes.",
+    "hf_token": "Open the Keys tab and save a Hugging Face token "
+                "to turn photos into meshes.",
     "character_studio": "Use the Setup check to install it, or "
                         "re-run the SKULLPT installer.",
 }
 
 
 class SettingsWindow(_GeometryWindow):
-    """Engines, switches, and the keys (T9, v1.8 S3). A key is stored
-    in a local file the repo never sees, and this window never shows
-    a key back - only whether one is saved."""
+    """Engines, Keys, Render, and Workspace tabs (T9, v1.8 S3).
+    A key is stored in a local file the repo never sees, and this
+    window never shows a key back - only whether one is saved."""
 
     GEOMETRY_KEY = "SettingsWindow"
 
@@ -3302,66 +3368,134 @@ class SettingsWindow(_GeometryWindow):
         self.setWindowTitle("SKULLPT - Settings")
         self.setMinimumSize(520, 420)
 
-        # S6: the settings content scrolls, so nothing is ever hidden
-        # off the bottom edge with no indication it exists.
-        content = QtWidgets.QWidget()
-        main = QtWidgets.QVBoxLayout(content)
-        main.setContentsMargins(12, 12, 12, 12)
-        main.setSpacing(12)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidget(content)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(
-            QtCore.Qt.ScrollBarAlwaysOff)
-        self.setCentralWidget(scroll)
+        # Settings is four compartments, not one long scroll. The
+        # old page measured 1,646 px tall in a 766 px viewport at
+        # 1366x768, with engines, a build switch, render defaults,
+        # three secrets, the workspace, and backup stacked together.
+        # Each tab keeps a contained S6 scroll safety net for a
+        # smaller saved window. Engines is only the unavoidable
+        # first visible tab; no control is newly selected.
+        central = QtWidgets.QWidget()
+        central_layout = QtWidgets.QVBoxLayout(central)
+        central_layout.setContentsMargins(12, 12, 12, 12)
+        central_layout.setSpacing(0)
+        self._tabs = QtWidgets.QTabWidget()
+        self._tabs.setObjectName("settingsTabs")
+        self._tabs.setAccessibleName("Settings sections")
+        engines_page, engines = _scroll_tab(
+            "settingsEnginesTab", margin=18, spacing=12, max_width=920)
+        keys_page, keys = _scroll_tab(
+            "settingsKeysTab", margin=18, spacing=10, max_width=920)
+        render_page, render = _scroll_tab(
+            "settingsRenderTab", margin=18, spacing=12, max_width=920)
+        workspace_page, workspace_layout = _scroll_tab(
+            "settingsWorkspaceTab", margin=18, spacing=12, max_width=920)
+        self._tabs.addTab(engines_page, "Engines")
+        self._tabs.addTab(keys_page, "Keys")
+        self._tabs.addTab(render_page, "Render")
+        self._tabs.addTab(workspace_page, "Workspace")
+        central_layout.addWidget(self._tabs)
+        self.setCentralWidget(central)
 
         engines_title = QtWidgets.QLabel("Engines")
         engines_title.setObjectName("heading")
-        main.addWidget(engines_title)
+        engines.addWidget(engines_title)
         # S6: one row per engine (name + status), not a form: the
         # status label takes the full remaining width and wraps, so
         # a long fix line can never run off the right edge.
         self._engine_rows = QtWidgets.QVBoxLayout()
+        self._engine_rows.setSpacing(10)
         self._engine_labels: dict[str, QtWidgets.QLabel] = {}
         for key, label in _ENGINE_LABELS.items():
             row = QtWidgets.QHBoxLayout()
+            row.setSpacing(16)
             name = QtWidgets.QLabel(label)
             name.setWordWrap(True)
+            name.setMinimumWidth(280)
+            name.setMaximumWidth(340)
+            name.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
             row.addWidget(name)
             value = QtWidgets.QLabel()
             value.setWordWrap(True)
+            value.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
             self._engine_labels[key] = value
             row.addWidget(value, 1)
             self._engine_rows.addLayout(row)
-        main.addLayout(self._engine_rows)
-        setup_btn = QtWidgets.QPushButton("Open the Setup check")
-        setup_btn.clicked.connect(self._open_setup_check)
-        main.addWidget(setup_btn)
+        engines.addLayout(self._engine_rows)
+        setup_row = QtWidgets.QHBoxLayout()
+        self._setup_btn = QtWidgets.QPushButton("Open the Setup check")
+        self._setup_btn.setObjectName("settingsSetupCheckButton")
+        self._setup_btn.clicked.connect(self._open_setup_check)
+        setup_row.addWidget(self._setup_btn)
+        setup_row.addStretch(1)
+        engines.addLayout(setup_row)
         setup_note = QtWidgets.QLabel(
             "The Setup check lists what is missing and fixes it from "
             "inside the app.")
         setup_note.setWordWrap(True)
         setup_note.setObjectName("muted")
-        main.addWidget(setup_note)
+        engines.addWidget(setup_note)
+        engines.addStretch(1)
 
-        switches_title = QtWidgets.QLabel("Switches")
-        switches_title.setObjectName("heading")
-        main.addWidget(switches_title)
-        self._critic_check = QtWidgets.QCheckBox(
-            "Critic compares renders against the reference picture")
-        self._critic_check.setChecked(
-            settings_mod.load_settings(self._workspace).get(
-                "critic_reference_check", True))
-        self._critic_check.toggled.connect(self._save_critic_toggle)
-        main.addWidget(self._critic_check)
+        self._add_key_section(
+            keys, "gemini", "Gemini key",
+            "The Gemini key plans your builds and checks the results. "
+            "Paste the key you already have. It is saved in your workspace "
+            "only, in a file the repo never sees. SKULLPT checks the "
+            "key works before saving it, and never shows it back.",
+            "Paste your Gemini key",
+            keycheck.GEMINI_KEY_PAGE)
+        keys.addSpacing(12)
+        self._add_key_section(
+            keys, "groq", "Groq key",
+            "The Groq key fixes drafts that fail a check. "
+            "Paste the key you already have. "
+            "It is saved in your workspace only, in a file the repo "
+            "never sees. SKULLPT checks the key works before saving "
+            "it, and never shows it back.",
+            "Paste your Groq key",
+            keycheck.GROQ_KEY_PAGE)
+        keys.addSpacing(12)
+        token_title = QtWidgets.QLabel("Hugging Face token")
+        token_title.setObjectName("heading")
+        keys.addWidget(token_title)
+        token_note = QtWidgets.QLabel(
+            "The token turns photos into 3D meshes on Hugging Face's free "
+            "GPU. It is saved in your workspace only, in a file the repo "
+            "never sees. SKULLPT checks the token works before saving "
+            "it, and never shows it back.")
+        token_note.setWordWrap(True)
+        token_note.setObjectName("muted")
+        keys.addWidget(token_note)
+        token_row = QtWidgets.QHBoxLayout()
+        self._token_field = QtWidgets.QLineEdit()
+        self._token_field.setEchoMode(QtWidgets.QLineEdit.Password)
+        self._token_field.setPlaceholderText("Paste your Hugging Face token")
+        token_row.addWidget(self._token_field, 1)
+        self._token_save_btn = QtWidgets.QPushButton("Save token")
+        self._token_save_btn.setObjectName("primary")
+        self._token_save_btn.clicked.connect(self._save_token)
+        token_row.addWidget(self._token_save_btn)
+        self._token_clear_btn = QtWidgets.QPushButton("Clear token")
+        self._token_clear_btn.clicked.connect(self._clear_token)
+        token_row.addWidget(self._token_clear_btn)
+        keys.addLayout(token_row)
+        self._token_status = QtWidgets.QLabel()
+        self._token_status.setObjectName("muted")
+        self._token_status.setWordWrap(True)
+        keys.addWidget(self._token_status)
+        keys.addStretch(1)
 
         render_title = QtWidgets.QLabel("Render settings")
         render_title.setObjectName("heading")
-        main.addWidget(render_title)
-        main.addWidget(QtWidgets.QLabel(
+        render.addWidget(render_title)
+        render_note = QtWidgets.QLabel(
             "Defaults for every build. A job can set its own in the "
-            "Render window."))
+            "Render window.")
+        render_note.setWordWrap(True)
+        render.addWidget(render_note)
         render_form = QtWidgets.QFormLayout()
+        render_form.setSpacing(10)
         self._engine_combo = QtWidgets.QComboBox()
         self._engine_combo.addItem("Auto (try EEVEE, fall back to Cycles)", "auto")
         self._engine_combo.addItem("EEVEE (fast, needs a GPU context)", "eevee")
@@ -3387,80 +3521,58 @@ class SettingsWindow(_GeometryWindow):
         self._tier_combo.addItem("Final (extra detail, 1024 bakes)", "final")
         self._tier_combo.currentIndexChanged.connect(self._save_render_settings)
         render_form.addRow("Material quality", self._tier_combo)
-        main.addLayout(render_form)
+        render.addLayout(render_form)
         self._last_engine_label = QtWidgets.QLabel()
         self._last_engine_label.setObjectName("muted")
         self._last_engine_label.setWordWrap(True)
-        main.addWidget(self._last_engine_label)
-
-        token_title = QtWidgets.QLabel("Hugging Face token")
-        token_title.setObjectName("heading")
-        main.addWidget(token_title)
-        token_note = QtWidgets.QLabel(
-            "The token turns photos into 3D meshes on Hugging Face's free "
-            "GPU. It is saved in your workspace only, in a file the repo "
-            "never sees. SKULLPT checks the token works before saving "
-            "it, and never shows it back.")
-        token_note.setWordWrap(True)
-        token_note.setObjectName("muted")
-        main.addWidget(token_note)
-        token_row = QtWidgets.QHBoxLayout()
-        self._token_field = QtWidgets.QLineEdit()
-        self._token_field.setEchoMode(QtWidgets.QLineEdit.Password)
-        self._token_field.setPlaceholderText("Paste your Hugging Face token")
-        token_row.addWidget(self._token_field, 1)
-        self._token_save_btn = QtWidgets.QPushButton("Save token")
-        self._token_save_btn.setObjectName("primary")
-        self._token_save_btn.clicked.connect(self._save_token)
-        token_row.addWidget(self._token_save_btn)
-        clear_btn = QtWidgets.QPushButton("Clear token")
-        clear_btn.clicked.connect(self._clear_token)
-        token_row.addWidget(clear_btn)
-        main.addLayout(token_row)
-        self._token_status = QtWidgets.QLabel()
-        self._token_status.setObjectName("muted")
-        main.addWidget(self._token_status)
-
-        self._add_key_section(
-            main, "gemini", "Gemini key",
-            "The Gemini key plans your builds and checks the results. "
-            "Paste the key you already have. It is saved in your workspace "
-            "only, in a file the repo never sees. SKULLPT checks the "
-            "key works before saving it, and never shows it back.",
-            "Paste your Gemini key",
-            keycheck.GEMINI_KEY_PAGE)
-        self._add_key_section(
-            main, "groq", "Groq key",
-            "The Groq key fixes drafts that fail a check. "
-            "Paste the key you already have. "
-            "It is saved in your workspace only, in a file the repo "
-            "never sees. SKULLPT checks the key works before saving "
-            "it, and never shows it back.",
-            "Paste your Groq key",
-            keycheck.GROQ_KEY_PAGE)
+        render.addWidget(self._last_engine_label)
+        render.addSpacing(12)
+        switches_title = QtWidgets.QLabel("Build check")
+        switches_title.setObjectName("heading")
+        render.addWidget(switches_title)
+        self._critic_check = QtWidgets.QCheckBox(
+            "Critic compares renders against the reference picture")
+        self._critic_check.setChecked(
+            settings_mod.load_settings(self._workspace).get(
+                "critic_reference_check", True))
+        self._critic_check.toggled.connect(self._save_critic_toggle)
+        render.addWidget(self._critic_check)
+        render.addStretch(1)
 
         workspace_title = QtWidgets.QLabel("Workspace")
         workspace_title.setObjectName("heading")
-        main.addWidget(workspace_title)
+        workspace_layout.addWidget(workspace_title)
         self._workspace_label = QtWidgets.QLabel(str(self._workspace))
         self._workspace_label.setWordWrap(True)
-        main.addWidget(self._workspace_label)
-        folder_btn = QtWidgets.QPushButton("Choose a different folder")
-        folder_btn.clicked.connect(self._choose_workspace)
-        main.addWidget(folder_btn)
-        main.addWidget(QtWidgets.QLabel(
-            "A new folder takes effect the next time SKULLPT opens."))
+        workspace_layout.addWidget(self._workspace_label)
+        folder_row = QtWidgets.QHBoxLayout()
+        self._folder_btn = QtWidgets.QPushButton("Choose a different folder")
+        self._folder_btn.setObjectName("settingsChooseFolderButton")
+        self._folder_btn.clicked.connect(self._choose_workspace)
+        folder_row.addWidget(self._folder_btn)
+        folder_row.addStretch(1)
+        workspace_layout.addLayout(folder_row)
+        workspace_note = QtWidgets.QLabel(
+            "A new folder takes effect the next time SKULLPT opens.")
+        workspace_note.setWordWrap(True)
+        workspace_layout.addWidget(workspace_note)
+        workspace_layout.addSpacing(12)
         backup_title = QtWidgets.QLabel("Backup")
         backup_title.setObjectName("heading")
-        main.addWidget(backup_title)
-        main.addWidget(QtWidgets.QLabel(
+        workspace_layout.addWidget(backup_title)
+        backup_note = QtWidgets.QLabel(
             "Back up the whole workspace into one zip file. Your keys "
-            "are never in a backup."))
+            "are never in a backup.")
+        backup_note.setWordWrap(True)
+        workspace_layout.addWidget(backup_note)
+        backup_row = QtWidgets.QHBoxLayout()
         backup_btn = QtWidgets.QPushButton("Back up workspace")
         backup_btn.clicked.connect(self._backup_workspace)
-        main.addWidget(backup_btn)
+        backup_row.addWidget(backup_btn)
+        backup_row.addStretch(1)
+        workspace_layout.addLayout(backup_row)
         self._backup_btn = backup_btn
-        main.addStretch(1)
+        workspace_layout.addStretch(1)
 
         restore_geometry(self, self.GEOMETRY_KEY)
         if self.width() < 520:
@@ -3625,6 +3737,7 @@ class SettingsWindow(_GeometryWindow):
         main.addLayout(get_row)
         status = QtWidgets.QLabel()
         status.setObjectName("muted")
+        status.setWordWrap(True)
         main.addWidget(status)
         self._key_fields[kind] = field
         self._key_statuses[kind] = status
@@ -3954,23 +4067,27 @@ you approve it, and only then does anything build.</p>
 <h3>The windows</h3>
 <p><b>Jobs</b> is home: your jobs as cards, the chat panel, and the
 status bar. <b>Render</b> shows the selected job as a 3D scene you
-can orbit, and lets you pick a part and edit it. <b>Character
+can orbit. Its side panel has <b>Parts</b>, <b>Renders</b>, and
+<b>Settings</b> tabs. <b>Character
 Studio</b> shapes a human with sliders, a skin and a rig.
+<b>Statue Stages</b> builds one judged stage at a time.
 <b>Images</b> is where you keep or reject generated pictures.
 <b>Library</b> holds everything you have filed. <b>Recipes</b>
 keeps the recipes your filed jobs graduate into, so you can start
 a new job from one. <b>Blender Add-ons</b> installs add-ons into
-Blender and manages the ones you have. <b>Settings</b> shows
-which engines are ready and holds your keys (Gemini, Groq,
-Hugging Face).</p>
+Blender and manages the ones you have. <b>Settings</b> has four
+tabs: <b>Engines</b> for what is ready and the Setup check,
+<b>Keys</b> for Gemini, Groq, and Hugging Face, <b>Render</b> for
+render defaults and the build check, and <b>Workspace</b> for the
+folder and backup.</p>
 <h3>Setup</h3>
 <p>The first time SKULLPT opens, the Setup check lists anything
 missing: an engine, the local model, or a key, with a button next
 to each one (Install, Pull the model, or Add in Settings).
-Engines install from inside the app; keys are pasted in Settings
-and saved in your workspace only, in files the repo never sees.
-The Setup check can be opened any time from File, then Setup
-check, or from the button in Settings.</p>
+Engines install from inside the app; keys are pasted in the
+Settings Keys tab and saved in your workspace only, in files the
+repo never sees. The Setup check can be opened any time from File,
+then Setup check, or from the button in the Settings Engines tab.</p>
 <h3>The five steps</h3>
 <ol>
 <li><b>Make.</b> Type "make a wooden shop panel" in the chat, or
@@ -3984,6 +4101,24 @@ on the card. If it is wrong, edit a part and approve again.</li>
 <li><b>File.</b> When it is right, press File. The job goes into the
 Library, and its recipe is saved for next time.</li>
 </ol>
+<h3>Statue stages</h3>
+<p>Open <b>Statue Stages</b> from the icon rail or Windows menu and
+choose a scene job. In <b>Part stages</b>, say which parts are anatomy,
+detail, and surround effects, then save and approve the description.
+The <b>Stages</b> tab opens one stage at a time: clay Anatomy, clay
+Detail, clay Effects, real-material Color, then Presentation on a
+display base. Build the open stage, judge its saved render, and keep
+or redo it. Keeping unlocks the next stage. Redo keeps every old
+attempt and marks later work stale. Keeping Presentation files the
+model, every kept snapshot, and front, side, back, and close-up
+renders into the Library. Imported and cloud meshes cannot be split
+into these part stages yet.</p>
+<p>While a stage builds, <b>Live work</b> shows the model developing
+in the native viewport. A part appears only after the backend confirms
+it, and a coloured cursor marks only a real active task at its real
+location. Activity names queued, working, done, and failed tasks.
+Drag to orbit, right drag to pan, and scroll to zoom while work runs.
+<b>Final render</b> is the saved snapshot you judge.</p>
 <h3>Pictures</h3>
 <p>Type "picture of a wooden sign" in the chat to generate reference
 pictures. Keep the ones you like in the Images window; the first kept
@@ -3992,7 +4127,8 @@ picture becomes the job's reference. A kept picture can be varied
 <h3>Mesh from a photo</h3>
 <p>Use Jobs, then Mesh from photo, and pick a photo. SKULLPT sends it
 to Hugging Face's free GPU and files the textured mesh in a job. You
-need a Hugging Face token (Settings) and an internet connection. The
+need a Hugging Face token (Settings, Keys tab) and an internet
+connection. The
 mesh is kept and the build imports it; a meshed job can also be
 packaged for Unreal without a Blender build first.</p>
 <h3>Opening an existing asset</h3>
@@ -4002,12 +4138,12 @@ original file is never changed; edited versions are filed next to it.
 The source mesh is kept in the workspace and the build imports it,
 instead of rebuilding from boxes.</p>
 <h3>Render settings</h3>
-<p>Settings holds the render defaults: engine (Auto tries EEVEE and
-falls back to Cycles when EEVEE cannot run on this machine),
-resolution, Cycles samples, denoise, and the material quality tier
-(Draft, Balanced, Final - how much detail the material recipes
-wire). A job can set its own in the Render window. Changing render
-settings never sends a job back for approval.</p>
+<p>The Settings Render tab holds the render defaults: engine (Auto
+tries EEVEE and falls back to Cycles when EEVEE cannot run on this
+machine), resolution, Cycles samples, denoise, and the material
+quality tier (Draft, Balanced, Final - how much detail the material
+recipes wire). A job can set its own in the Render window Settings
+tab. Changing render settings never sends a job back for approval.</p>
 <h3>Materials and the dial</h3>
 <p>A part's material can be a flat preset (wood, metal, glass) or a
 real procedural material: pick a part in the Render window, press
@@ -4090,7 +4226,8 @@ instead of failing quietly. Extension support is a later
 addition.</p>
 <h3>Your workspace</h3>
 <p>Everything lives in your workspace folder: jobs, the library,
-image batches, and settings. The folder is shown in Settings. File,
+image batches, and settings. The folder is shown in the Settings
+Workspace tab. File,
 then Back up workspace, to zip the whole workspace into one file
 (your keys are never in a backup). File, then Open workspace,
 switches to another folder right away.</p>

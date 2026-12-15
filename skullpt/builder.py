@@ -110,6 +110,31 @@ def _run_critic(job: Job, desc: dict, outputs: list[str], seats: dict,
     return critique, rounds
 
 
+def _run_physics_stage(desc: dict, job: Job, outputs: list[str]) -> dict | None:
+    """The P2-14 physics stage, shared by the first check pass and
+    the vision-loop re-check: compute part masses from the built
+    meshes, inject the GLB extras, file the physics report. Adds
+    the report's file name to `outputs` when it lands. Returns the
+    report dict, or None when no part carries a physics block (or
+    no GLB was produced to carry one)."""
+    if not any(o.endswith(".glb") for o in outputs):
+        return None
+    from . import physics as physics_mod
+    from .blender_export import _slug
+
+    report = physics_mod.run_physics_stage(desc, job.output_dir)
+    if report is None:
+        return None
+    name = f"{_slug(desc['name'])}.physics.json"
+    if name not in outputs:
+        outputs.append(name)
+    job.log("physics_stage",
+            total_mass_kg=report["assembly"].get("total_mass_kg"),
+            parts=len(report["parts"]),
+            no_physics=len(report["no_physics"]))
+    return report
+
+
 def material_report(desc: dict) -> dict:
     """The per-part material lines for a build report (v1.11, M2):
     {part_id: {breadcrumb, nodes, tier, displacement}} for every
@@ -185,6 +210,14 @@ def build_job(job: Job, workspace: Path, seats_path=None,
     """
     job.require_approved()  # the Plan Gate - nothing builds unapproved
     desc = job.load_description()
+    if desc.get("kind") == "scene" and desc.get("statue_stages") is True:
+        # A statue job has five judged gates. The ordinary one-shot
+        # build would skip every verdict, so refuse without failing
+        # the approved job.
+        message = ("This job uses statue stages. Open Statue Stages "
+                   "and build the open stage there.")
+        return {"ok": False, "stage": "statue_stages",
+                "problems": [message]}
     from . import applog
 
     applog.get_logger().info("build started: %s", job.dir.name)
@@ -278,6 +311,13 @@ def build_job(job: Job, workspace: Path, seats_path=None,
     try:
         report_checks = checks_mod.run_machine_checks(desc, job.output_dir, outputs)
 
+        # Physics stage (P2-14): parts with physics blocks get their
+        # mass/CG computed from the built meshes, written into the
+        # GLB as node extras, and reported - before the gate, which
+        # verifies the extras landed. Runs whenever a GLB landed and
+        # any part carries a block; None when none do.
+        physics_report = _run_physics_stage(desc, job, outputs)
+
         gate = None
         if desc.get("game_ready") and any(o.endswith(".glb") for o in outputs):
             from . import gameready
@@ -303,6 +343,7 @@ def build_job(job: Job, workspace: Path, seats_path=None,
     if vision_rounds:
         # patches changed the description -> facts must be re-checked
         report_checks = checks_mod.run_machine_checks(desc, job.output_dir, outputs)
+        physics_report = _run_physics_stage(desc, job, outputs)
         if desc.get("game_ready") and any(o.endswith(".glb") for o in outputs):
             from . import gameready
             gate = gameready.run_gate(desc, job.output_dir, outputs)
@@ -331,6 +372,8 @@ def build_job(job: Job, workspace: Path, seats_path=None,
     materials = material_report(desc)
     if materials:
         report["materials"] = materials
+    if physics_report is not None:
+        report["physics"] = physics_report
     if gate is not None:
         report["game_ready"] = gate
     if vision_rounds:

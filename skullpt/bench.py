@@ -423,6 +423,14 @@ def _workspace_state_files(workspace: Path) -> dict:
                 except (OSError, ValueError):
                     report = None
             ref = desc.get("reference") or {}
+            statue_summary = None
+            if desc.get("statue_stages") is True:
+                try:
+                    from . import statue_stages as statue_mod
+
+                    statue_summary = statue_mod.summary(job)
+                except Exception as exc:
+                    statue_summary = {"error": str(exc)}
             jobs.append({
                 "name": job_dir.name,
                 "title": desc.get("name", job_dir.name),
@@ -439,6 +447,7 @@ def _workspace_state_files(workspace: Path) -> dict:
                                       and Path(ref["stored_at"]).exists()),
                 "reference_source": ref.get("source"),
                 "report": report,
+                "statue_stages": statue_summary,
             })
     batches = []
     images_root = workspace / "images"
@@ -657,6 +666,77 @@ def act(workspace: Path, action: str, payload: dict, cancel=None) -> dict:
         return {"ok": True, "job": job.dir.name,
                 "detail": f"character job created: {job.dir.name} - "
                 "shape the human, then approve it to build"}
+    if action == "statue-setup":
+        job = _job(workspace, str(payload.get("job", "")))
+        assignments = payload.get("assignments") or {}
+        if not isinstance(assignments, dict):
+            raise ValueError("statue-setup needs an assignments object")
+        new_state = job.edit_statue_stages(
+            bool(payload.get("enabled", True)), assignments)
+        detail = ("Statue stages saved. Anatomy parts build first, "
+                  "then detail and effects.")
+        if new_state == "awaiting_approval":
+            detail += " Approve the description before building."
+        return {"ok": True, "job": job.dir.name, "state": new_state,
+                "detail": detail}
+    if action == "statue-build":
+        job = _job(workspace, str(payload.get("job", "")))
+        stage = str(payload.get("stage", ""))
+
+        def do_statue(cancel, report):
+            from . import statue_stages as statue_mod
+
+            points = {"export": 0.72, "check": 0.86, "critic": 0.96}
+            starts = {"export": 0.05, "check": 0.72, "critic": 0.86}
+
+            def on_progress(kind, detail, fraction=None):
+                point = points.get(kind)
+                if fraction is not None and point is not None:
+                    base = starts.get(kind, 0.0)
+                    clamped = max(0.0, min(1.0, fraction))
+                    report(base + clamped * (point - base),
+                           f"{stage}: {detail}")
+                else:
+                    report(point, f"{stage}: {detail}")
+
+            report(0.05, f"starting {stage}")
+            result_data = statue_mod.build_stage(
+                job, workspace, stage, cancel=cancel,
+                progress=on_progress)
+            if not result_data.get("ok"):
+                raise RuntimeError(
+                    "; ".join(result_data.get("problems", [])[:3]))
+            return result_data.get("detail") or f"{stage} is ready to judge"
+
+        queue = f"heavy:{workspace}"
+        run_id = _start_run("statue stage", f"{job.dir.name} {stage}",
+                            do_statue, queue=queue)
+        position = queue_position(queue, run_id)
+        result = {"ok": True, "job": job.dir.name, "run": run_id,
+                  "stage": stage}
+        if position:
+            result["queued"] = True
+            result["detail"] = (
+                f"{stage} is queued at position {position}. It builds "
+                "when the heavy run ahead of it finishes.")
+        return result
+    if action == "statue-keep":
+        from . import statue_stages as statue_mod
+
+        job = _job(workspace, str(payload.get("job", "")))
+        result = statue_mod.keep_stage(
+            job, workspace, str(payload.get("stage", "")))
+        return {"ok": True, "job": job.dir.name,
+                "detail": result["detail"],
+                "library": result.get("library")}
+    if action == "statue-redo":
+        from . import statue_stages as statue_mod
+
+        job = _job(workspace, str(payload.get("job", "")))
+        result = statue_mod.redo_stage(
+            job, str(payload.get("stage", "")))
+        return {"ok": True, "job": job.dir.name,
+                "detail": result["detail"]}
     if action == "build":
         job = _job(workspace, str(payload.get("job", "")))
 

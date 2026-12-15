@@ -297,6 +297,8 @@ QTabBar::tab {{
     border-bottom: 2px solid transparent;
 }}
 QTabBar::tab:selected {{ color: {BONE}; border-bottom: 2px solid {amber}; }}
+QTabBar::tab:hover {{ color: {BONE}; background: {CANVAS_SOFT}; }}
+QTabBar::tab:focus {{ color: {BONE}; background: {CANVAS_SOFT}; }}
 QProgressBar {{
     background: {CANVAS_SOFT};
     border: 1px solid {HAIRLINE};

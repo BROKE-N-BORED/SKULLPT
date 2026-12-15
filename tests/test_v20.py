@@ -1212,8 +1212,15 @@ class LodTemplateTests(unittest.TestCase):
         # to have: the displacement subdivision, on built parts
         # only (the part loop never touches the human, and built
         # parts have no shape keys). The DECIMATE apply stays
-        # forbidden - this test pins the apply count at exactly
-        # one, so any future apply is a deliberate decision.
+        # forbidden - this test pins the apply count, so any
+        # future apply is a deliberate decision.
+        # v1.19 (C2) is that deliberate decision, made once more:
+        # the boolean subtract pass applies its DIFFERENCE
+        # modifiers so the GLB carries the real cut openings. It
+        # runs on built parts only, exactly like the displacement
+        # apply - the human is never in D["parts"], so it is never
+        # a cut target. The pin now names both applies, in
+        # template order.
         template = blender_export._BUILD_TEMPLATE
         self.assertNotIn("modifier_move_to_index", template)
         self.assertNotIn("export_apply=False", template)
@@ -1221,7 +1228,8 @@ class LodTemplateTests(unittest.TestCase):
                    if "modifier_apply" in line]
         self.assertEqual(
             applies,
-            ["bpy.ops.object.modifier_apply(modifier=subdiv.name)"])
+            ["bpy.ops.object.modifier_apply(modifier=subdiv.name)",
+             "bpy.ops.object.modifier_apply(modifier=mod.name)"])
 
 
 @unittest.skipUnless(
@@ -1363,7 +1371,7 @@ class ReadmeTests(unittest.TestCase):
         self.assertNotIn("No Character studio yet", self.text)
 
     def test_bench_section_describes_multi_window_bench(self):
-        self.assertIn("ten windows", self.text)
+        self.assertIn("eleven windows", self.text)
 
     def test_module_list_covers_current_modules(self):
         for module in ("tokenfile", "keycheck", "ollama", "update",
@@ -1380,11 +1388,11 @@ class DesignDocTests(unittest.TestCase):
         self.text = (ROOT / "DESIGN.md").read_text()
 
     def test_header_names_v112(self):
-        self.assertIn("v1.18", self.text.splitlines()[0]
+        self.assertIn("v1.19", self.text.splitlines()[0]
                       + "\n" + "\n".join(self.text.splitlines()[1:60]))
 
     def test_nine_windows(self):
-        self.assertIn("ten windows", self.text)
+        self.assertIn("eleven windows", self.text)
         self.assertNotIn("five windows", self.text)
 
     def test_amber_is_a_fixed_token(self):
@@ -1411,10 +1419,10 @@ class VersionTests(unittest.TestCase):
     def test_version_is_111_everywhere(self):
         from skullpt import __version__
 
-        self.assertEqual(__version__, "1.18")
-        self.assertIn("v1.18", (ROOT / "README.md").read_text())
-        self.assertIn("v1.18", (ROOT / "CHANGELOG.md").read_text())
-        self.assertIn("v1.18", (ROOT / "DESIGN.md").read_text())
+        self.assertEqual(__version__, "1.19")
+        self.assertIn("v1.19", (ROOT / "README.md").read_text())
+        self.assertIn("v1.19", (ROOT / "CHANGELOG.md").read_text())
+        self.assertIn("v1.19", (ROOT / "DESIGN.md").read_text())
 
     def test_changelog_has_a_v110_section(self):
         text = (ROOT / "CHANGELOG.md").read_text()

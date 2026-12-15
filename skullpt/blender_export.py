@@ -39,9 +39,11 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import live_work
 from . import materials as materials_mod
 
 from .expand import expand_parts
+from .statue_geometry import custom_mesh
 from .viewer import part_box, scene_data
 
 # Same hues as the render window, so the window and the renders agree.
@@ -326,9 +328,21 @@ def build_payload(desc: dict, out_dir: Path, slug: str) -> dict:
             "path": src.get("path_cm"),
             "radius": src.get("radius_cm", 2),
             "bevel": src.get("bevel_cm"),
+            # Car-body vocabulary (v1.19, C1/C2/C4): the profile
+            # sweep's taper, the wedge's high-edge flip, and the
+            # boolean cutters. They ride from the EXPANDED part, so
+            # repeat/mirror copies carry their own moved cutters.
+            "taper": src.get("taper"),
+            "flip_x": bool(src.get("flip_x")),
+            "subtract": src.get("subtract"),
+            # Shards and swirls are generated once in
+            # statue_geometry.py. Blender, the viewport, and the
+            # budget estimate all use that exact mesh.
+            "custom_mesh": custom_mesh(box["min"], box["size"], src),
             "texture": resolve_texture(src),
             "color": color, "metallic": metallic, "roughness": roughness,
             "glass": src.get("material") == "glass",
+            "stage": src.get("stage", "anatomy"),
             "glow": box["type"] in ("lamp", "light", "lantern"),
             "material_spec": _part_material_spec(src, box["size"], tier),
         })
@@ -355,7 +369,92 @@ def build_payload(desc: dict, out_dir: Path, slug: str) -> dict:
     payload["mesh_file"] = str(mesh[0]) if mesh else None
     payload["mesh_format"] = mesh[1] if mesh else None
     payload["mesh_scale"] = mesh[2] if mesh else 1.0
+    payload.update(_live_payload_fields(None, None, "blender-build"))
     return payload
+
+
+def live_work_plan(desc: dict, out_dir: Path | None = None) -> list[dict]:
+    """The exact Blender tasks a scene build will perform, in order.
+
+    This reads the same payload as the generated scripts, so part,
+    cutter, camera, export, and render identities cannot drift from
+    the work Blender actually receives. Blender geometry and renders
+    are sequential processes; the plan does not pretend otherwise.
+    """
+    payload = build_payload(desc, out_dir or Path("."), _slug(desc["name"]))
+    tasks = [
+        live_work.task("start-blender", "process", "Start Blender",
+                       "blender_geometry"),
+        live_work.task("scene-setup", "scene", "Set up the Blender scene",
+                       "blender_geometry"),
+    ]
+    for part in payload["parts"]:
+        center = [part["min"][i] + part["size"][i] / 2 for i in range(3)]
+        if part["type"] == "display_base":
+            label = f"Build display base {part['id']}"
+        elif part.get("stage") == "effects":
+            label = f"Build effects part {part['id']}"
+        elif part.get("stage") == "detail":
+            label = f"Build detail part {part['id']}"
+        else:
+            label = f"Build part {part['id']}"
+        tasks.append(live_work.task(
+            f"part:{part['id']}", "part", label, "blender_geometry",
+            part_id=part["id"], location_cm=center, spatial=True))
+    for part in payload["parts"]:
+        if part.get("subtract"):
+            center = [part["min"][i] + part["size"][i] / 2 for i in range(3)]
+            tasks.append(live_work.task(
+                f"cuts:{part['id']}", "cuts",
+                f"Cut openings in {part['id']}", "blender_geometry",
+                part_id=part["id"], location_cm=center, spatial=True))
+    if payload.get("mesh_file"):
+        tasks.append(live_work.task(
+            "import-mesh", "mesh", "Import the scene mesh",
+            "blender_geometry"))
+    tasks.extend([
+        live_work.task("lighting", "lighting", "Add scene lighting",
+                       "blender_geometry"),
+        live_work.task("measure", "measure", "Measure the built meshes",
+                       "blender_geometry"),
+    ])
+    for cam in payload["cameras"]:
+        tasks.append(live_work.task(
+            f"camera:{cam['name']}", "camera",
+            f"Place camera {cam['name']}", "blender_geometry",
+            location_cm=cam["position_cm"], spatial=True))
+    if payload.get("game_ready"):
+        tasks.extend([
+            live_work.task("export-lod1", "export", "Export LOD 1",
+                           "blender_geometry"),
+            live_work.task("export-lod2", "export", "Export LOD 2",
+                           "blender_geometry"),
+            live_work.task("export-collision", "export",
+                           "Export collision boxes", "blender_geometry"),
+        ])
+    tasks.extend([
+        live_work.task("export-glb", "export", "Export the model",
+                       "blender_geometry"),
+        live_work.task("save-blend", "export", "Save the Blender scene",
+                       "blender_geometry"),
+        live_work.task("render-engine", "render_setup",
+                       "Choose the render engine", "blender_render"),
+        live_work.task("open-render-scene", "render_setup",
+                       "Open the scene for rendering", "blender_render"),
+    ])
+    for cam in payload["cameras"]:
+        tasks.append(live_work.task(
+            f"render:{cam['file']}", "render", f"Render {cam['name']}",
+            "blender_render", location_cm=cam["look_at_cm"], spatial=True))
+    return tasks
+
+
+def _live_payload_fields(context, tasks, source: str) -> dict:
+    return {
+        "live_context": context,
+        "live_tasks": {str(item["id"]): item for item in (tasks or [])},
+        "live_source": source,
+    }
 
 
 def render_build_template(payload: dict) -> str:
@@ -363,12 +462,17 @@ def render_build_template(payload: dict) -> str:
     dict first, then the surface colour as an RGB tuple. Same two
     replaces, same order as generate_script always did."""
     script = _BUILD_TEMPLATE.replace("__PAYLOAD__", repr(payload))
+    script = script.replace("__LIVE_EVENT_HELPER__", _LIVE_EVENT_TEMPLATE)
     return script.replace("__SURFACE__", repr(_hex_rgb(payload["surface"])))
 
 
-def generate_script(desc: dict, out_dir: Path, slug: str) -> str:
+def generate_script(desc: dict, out_dir: Path, slug: str,
+                    live_context=None, live_tasks=None) -> str:
     """Build the Blender Python script for a description. Pure function."""
-    return render_build_template(build_payload(desc, out_dir, slug))
+    payload = build_payload(desc, out_dir, slug)
+    payload.update(_live_payload_fields(
+        live_context, live_tasks, "blender-build"))
+    return render_build_template(payload)
 
 
 def _resolve_mesh_file(desc: dict, out_dir: Path):
@@ -414,7 +518,8 @@ def _resolve_mesh_file(desc: dict, out_dir: Path):
         "its description.")
 
 
-def generate_render_script(desc: dict, out_dir: Path, slug: str) -> str:
+def generate_render_script(desc: dict, out_dir: Path, slug: str,
+                           live_context=None, live_tasks=None) -> str:
     """The RENDER script (P3): opens the .blend the build script saved
     and renders every camera in it. The engine comes from the DS_ENGINE
     environment variable (set by the caller); resolution, samples and
@@ -433,7 +538,10 @@ def generate_render_script(desc: dict, out_dir: Path, slug: str) -> str:
         "res": res, "samples": render.get("samples", 24),
         "denoise": bool(render.get("denoise", False)),
     }
-    return _RENDER_TEMPLATE.replace("__PAYLOAD__", repr(payload))
+    payload.update(_live_payload_fields(
+        live_context, live_tasks, "blender-render"))
+    script = _RENDER_TEMPLATE.replace("__PAYLOAD__", repr(payload))
+    return script.replace("__LIVE_EVENT_HELPER__", _LIVE_EVENT_TEMPLATE)
 
 
 _PROBE_SCRIPT = '''
@@ -553,6 +661,34 @@ def render_material_preview(spec: dict, workspace, exe=None,
     return png
 
 
+_LIVE_EVENT_TEMPLATE = r'''
+import json as _ds_json
+import time as _ds_time
+_DS_EVENT_SEQUENCE = [0]
+
+def _ds_event(event, task_id=None, phase=None, detail=None):
+    context = D.get("live_context")
+    if not context:
+        return
+    item = (D.get("live_tasks") or {}).get(task_id, {}) if task_id else {}
+    _DS_EVENT_SEQUENCE[0] += 1
+    row = {
+        "job": context.get("job"), "stage": context.get("stage"),
+        "attempt": context.get("attempt"), "event": event,
+        "lane": item.get("lane"), "task_id": task_id,
+        "task_kind": item.get("kind"), "label": item.get("label"),
+        "part_id": item.get("part_id"),
+        "location_cm": item.get("location_cm"),
+        "spatial": bool(item.get("spatial")), "phase": phase,
+        "detail": detail or "", "source": D.get("live_source", "blender"),
+        "source_sequence": _DS_EVENT_SEQUENCE[0],
+        "source_time": _ds_time.time(), "data": {},
+    }
+    print("SKULLPT_EVENT " + _ds_json.dumps(row, separators=(",", ":")),
+          flush=True)
+'''
+
+
 _BUILD_TEMPLATE_HEAD = r'''
 import bpy, math, os, json
 from mathutils import Vector
@@ -560,6 +696,9 @@ from mathutils import Vector
 D = __PAYLOAD__
 OUT = D["out"]
 os.makedirs(OUT, exist_ok=True)
+__LIVE_EVENT_HELPER__
+_ds_event("task_completed", "start-blender")
+_ds_event("task_started", "scene-setup")
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
@@ -572,6 +711,7 @@ bg = world.node_tree.nodes["Background"]
 sr, sg, sb = (max(0.0, min(1.0, float(c))) for c in __SURFACE__)
 bg.inputs[0].default_value = (sr, sg, sb, 1.0)
 bg.inputs[1].default_value = 0.6
+_ds_event("task_completed", "scene-setup")
 '''
 
 # The material section, shared by the build script and the preview
@@ -1624,6 +1764,53 @@ def build_extrude(part, mn, sz):
         faces.append((i, j, n + j, n + i))
     return _finish_mesh(part, verts, faces, uvs)
 
+def build_profile(part, mn, sz):
+    # Side-profile extrusion (v1.19, C1) - THE car-body op. The
+    # profile points are [x, z] offsets in metres-from-cm from the
+    # part's min corner: x along the part, z up. The silhouette is
+    # swept along Y across sz[1]. "taper" [near, far] scales each
+    # ring's points around the profile centroid, so a body can
+    # narrow toward one side (a tapering greenhouse, a haunch that
+    # swells out). Winding is normalised from the signed area, so a
+    # profile written in either direction builds with outward
+    # normals.
+    prof = [(pt[0] / 100.0, pt[1] / 100.0) for pt in part["profile"]]
+    area = 0.0
+    for i in range(len(prof)):
+        x0, z0 = prof[i]
+        x1, z1 = prof[(i + 1) % len(prof)]
+        area += x0 * z1 - x1 * z0
+    if area < 0:
+        prof = prof[::-1]
+    taper = part.get("taper") or [1.0, 1.0]
+    cx = sum(p[0] for p in prof) / len(prof)
+    cz = sum(p[1] for p in prof) / len(prof)
+    def ring(scale, y):
+        return [(mn[0] + cx + (x - cx) * scale, y,
+                 mn[2] + cz + (z - cz) * scale) for x, z in prof]
+    n = len(prof)
+    verts = ring(float(taper[0]), mn[1]) + ring(float(taper[1]), mn[1] + sz[1])
+    uvs = [(x * 0.5, z * 0.5) for x, z in prof] * 2
+    faces = [tuple(range(n)), tuple(range(2 * n - 1, n - 1, -1))]
+    for i in range(n):
+        j = (i + 1) % n
+        faces.append((i, n + i, n + j, j))
+    return _finish_mesh(part, verts, faces, uvs)
+
+def build_wedge(part, mn, sz):
+    # Triangular prism (v1.19, C4): the high edge stands at +X
+    # (flip_x puts it at -X) - splitters, spoiler blades, power
+    # domes. Built as a 3-point profile extrusion, so it shares the
+    # profile builder's winding and UV rules exactly.
+    if part.get("flip_x"):
+        prof = [[0.0, 0.0], [sz[0] * 100.0, 0.0], [0.0, sz[2] * 100.0]]
+    else:
+        prof = [[0.0, 0.0], [sz[0] * 100.0, 0.0], [sz[0] * 100.0, sz[2] * 100.0]]
+    sub = dict(part)
+    sub["profile"] = prof
+    sub["taper"] = [1.0, 1.0]
+    return build_profile(sub, mn, sz)
+
 def build_lathe(part, mn, sz):
     # profile points are [radius_cm, z_cm]; position_cm was the centre of
     # the base, so the footprint min sits one radius out on x/y.
@@ -1687,6 +1874,16 @@ def build_tube(part):
             faces.append((a, b, c, d2))
     return _finish_mesh(part, verts, faces, uvs)
 
+def build_custom(part):
+    # Statue shards and swirls arrive as the exact centimetre mesh
+    # generated by statue_geometry.py, so Blender does not carry a
+    # second copy of the shape rules.
+    mesh = part["custom_mesh"]
+    verts = [tuple(v / 100.0 for v in point) for point in mesh["verts_cm"]]
+    faces = [tuple(face) for face in mesh["faces"]]
+    uvs = [tuple(uv) for uv in mesh.get("uvs", [])]
+    return _finish_mesh(part, verts, faces, uvs)
+
 MAT_STATS = {}
 
 for part in D["parts"]:
@@ -1695,17 +1892,26 @@ for part in D["parts"]:
     # already occupies that volume. Hand-added parts (floor, props)
     # still build.
     if D.get("mesh_file") and part["type"] == "imported":
+        _ds_event("task_skipped", "part:" + part["id"],
+                  detail="The imported mesh already carries this part.")
         continue
+    _ds_event("task_started", "part:" + part["id"], phase="geometry")
     mn = [v / 100.0 for v in part["min"]]
     sz = [v / 100.0 for v in part["size"]]
     center = (mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2] + sz[2] / 2)
     shape = part["shape"]
     if shape == "extrude" and part["profile"]:
         obj = build_extrude(part, mn, sz)
+    elif shape == "profile" and part["profile"]:
+        obj = build_profile(part, mn, sz)
+    elif shape == "wedge":
+        obj = build_wedge(part, mn, sz)
     elif shape == "lathe" and part["profile"]:
         obj = build_lathe(part, mn, sz)
     elif shape == "tube" and part["path"]:
         obj = build_tube(part)
+    elif shape in ("shard", "swirl") and part.get("custom_mesh"):
+        obj = build_custom(part)
     elif shape == "cylinder":
         bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=sz[0] / 2, depth=sz[2], location=center)
         obj = bpy.context.active_object
@@ -1726,8 +1932,12 @@ for part in D["parts"]:
             bevel = obj.modifiers.new("soften", "BEVEL")
             bevel.width = 0.012
             bevel.segments = 2
-    if shape in ("box", "extrude") and part.get("bevel") is not None:
-        # an explicit bevel_cm replaces the default softening (0 = sharp)
+    if part.get("bevel") is not None:
+        # An explicit bevel_cm replaces the default softening
+        # (0 = sharp). Since v1.19 (C3) it applies to EVERY shape -
+        # it used to reach only box/extrude, so a bevel written on a
+        # cylinder, lathe, tube, profile or wedge part was silently
+        # dropped and the part kept its razor edges.
         for mod in list(obj.modifiers):
             if mod.type == "BEVEL":
                 obj.modifiers.remove(mod)
@@ -1736,6 +1946,8 @@ for part in D["parts"]:
             bevel.width = float(part["bevel"]) / 100.0
             bevel.segments = 3
     obj.name = part["id"]
+    _ds_event("task_progress", "part:" + part["id"], phase="material",
+              detail="Making the material for " + part["id"] + ".")
     mat = make_material(part)
     obj.data.materials.append(mat)
     displaced = False
@@ -1777,8 +1989,81 @@ for part in D["parts"]:
         lamp.name = part["id"] + " light"
         lamp.data.energy = 60
         lamp.data.color = (1.0, 0.75, 0.45)
+    _ds_event("task_completed", "part:" + part["id"])
+
+def _make_cutter(spec, name):
+    # Boolean cutter geometry (v1.19, C2): built only to be cut out
+    # of its part - never materialed, never exported. Positions are
+    # scene cm: box by min corner, cylinder by centre, profile by
+    # min corner swept width_cm along Y (the build_profile rules).
+    cshape = spec.get("shape", "box")
+    pos = [float(v) / 100.0 for v in spec["position_cm"]]
+    if cshape == "cylinder":
+        bpy.ops.mesh.primitive_cylinder_add(
+            vertices=32, radius=float(spec["radius_cm"]) / 100.0,
+            depth=float(spec["depth_cm"]) / 100.0, location=tuple(pos))
+        obj = bpy.context.active_object
+        axis = spec.get("axis", "z")
+        if axis == "y":
+            obj.rotation_euler = (math.radians(90), 0, 0)
+        elif axis == "x":
+            obj.rotation_euler = (0, math.radians(90), 0)
+        if axis in ("x", "y"):
+            bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+        obj.name = name
+        return obj
+    if cshape == "profile":
+        prof = spec["profile_cm"]
+        sz = [max(float(pt[0]) for pt in prof) / 100.0,
+              float(spec["width_cm"]) / 100.0,
+              max(float(pt[1]) for pt in prof) / 100.0]
+        return build_profile({"id": name, "profile": prof, "taper": [1.0, 1.0]},
+                             pos, sz)
+    size = [float(v) / 100.0 for v in spec["size_cm"]]
+    center = tuple(pos[i] + size[i] / 2 for i in range(3))
+    bpy.ops.mesh.primitive_cube_add(location=center)
+    obj = bpy.context.active_object
+    obj.dimensions = tuple(max(v, 0.001) for v in size)
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    obj.name = name
+    return obj
+
+# Boolean subtraction (v1.19, C2): each part's "subtract" cutters are
+# cut out of it with an EXACT boolean, applied at once so the GLB
+# carries the real openings (wheel arches, grille mouths). The
+# bevel modifiers sit BELOW the boolean in the stack, so panel
+# edges stay softened while the cut edges stay crisp. Cutters are
+# deleted as soon as their cut lands.
+CUTS = 0
+for part in D["parts"]:
+    cuts = part.get("subtract") or []
+    if not cuts:
+        continue
+    _ds_event("task_started", "cuts:" + part["id"], phase="boolean cuts")
+    target = bpy.data.objects.get(part["id"])
+    if target is None or target.type != "MESH":
+        _ds_event("task_skipped", "cuts:" + part["id"],
+                  detail="The built mesh for this part was not found.")
+        continue
+    for ci, spec in enumerate(cuts):
+        cutter = _make_cutter(spec, "__cut_%s_%d" % (part["id"], ci))
+        mod = target.modifiers.new("cut%d" % ci, "BOOLEAN")
+        mod.operation = "DIFFERENCE"
+        if hasattr(mod, "solver"):
+            mod.solver = "EXACT"
+        mod.object = cutter
+        bpy.ops.object.select_all(action="DESELECT")
+        target.select_set(True)
+        bpy.context.view_layer.objects.active = target
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        target.select_set(False)
+        bpy.data.objects.remove(cutter, do_unlink=True)
+        CUTS += 1
+    _ds_event("task_completed", "cuts:" + part["id"])
+print("DS_CUTS", CUTS)
 
 if D.get("mesh_file"):
+    _ds_event("task_started", "import-mesh")
     # The real mesh behind the job (T21/T30): imported before stats,
     # LODs and the GLB export, so it counts everywhere the built parts
     # count. .obj/.stl sources are measured as centimetres on ingest
@@ -1814,17 +2099,68 @@ if D.get("mesh_file"):
                 bpy.context.view_layer.objects.active = obj
                 bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
     print("DS_MESH", D["mesh_file"])
+    _ds_event("task_completed", "import-mesh")
 
+_ds_event("task_started", "lighting")
 sun_data = bpy.data.lights.new("Sun", "SUN")
 sun_data.energy = 2.2
 sun = bpy.data.objects.new("Sun", sun_data)
 scene.collection.objects.link(sun)
 sun.rotation_euler = (math.radians(50), math.radians(10), math.radians(-35))
+_ds_event("task_completed", "lighting")
 
 # Rendering is the second phase (generate_render_script): the build
 # script creates the camera objects and stops. The render script opens
 # the saved .blend and renders them, so an engine fallback re-runs
 # renders only (P3).
+def _mesh_measure(em, matrix):
+    # Volume, surface area and centroid of an evaluated mesh, in
+    # world space (P2-14): the divergence-theorem sum over the loop
+    # triangles. Volume is translation-invariant; the centroid is
+    # not, so the object's world matrix goes in first. An open or
+    # flat mesh (a tube has no caps) has no honest enclosed volume:
+    # it reports the signed sum's magnitude like any other mesh and
+    # the physics stage decides what the number means (shell parts
+    # use area x wall, never this volume). The centroid falls back
+    # to the area-weighted face centroid when the volume vanishes.
+    em.calc_loop_triangles()
+    verts = em.vertices
+    vol6 = 0.0
+    area = 0.0
+    cx = cy = cz = 0.0
+    ax = ay = az = 0.0
+    for tri in em.loop_triangles:
+        a = matrix @ verts[tri.vertices[0]].co
+        b = matrix @ verts[tri.vertices[1]].co
+        c = matrix @ verts[tri.vertices[2]].co
+        ux, uy, uz = b.x - a.x, b.y - a.y, b.z - a.z
+        vx, vy, vz = c.x - a.x, c.y - a.y, c.z - a.z
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        tarea = 0.5 * math.sqrt(nx * nx + ny * ny + nz * nz)
+        area += tarea
+        ax += tarea * (a.x + b.x + c.x) / 3.0
+        ay += tarea * (a.y + b.y + c.y) / 3.0
+        az += tarea * (a.z + b.z + c.z) / 3.0
+        w = (a.x * (b.y * c.z - b.z * c.y)
+             - a.y * (b.x * c.z - b.z * c.x)
+             + a.z * (b.x * c.y - b.y * c.x))
+        vol6 += w
+        cx += w * (a.x + b.x + c.x)
+        cy += w * (a.y + b.y + c.y)
+        cz += w * (a.z + b.z + c.z)
+    volume = abs(vol6) / 6.0
+    if abs(vol6) > 1e-12:
+        centroid = (cx / (4.0 * vol6), cy / (4.0 * vol6),
+                    cz / (4.0 * vol6))
+    elif area > 0:
+        centroid = (ax / area, ay / area, az / area)
+    else:
+        centroid = (0.0, 0.0, 0.0)
+    return volume, area, centroid
+
+_ds_event("task_started", "measure")
 dg = bpy.context.evaluated_depsgraph_get()
 stats = {"parts": {}, "total_tris": 0, "materials": MAT_STATS,
          "wear_nodes": len(_WEAR_GROUP.nodes) if _WEAR_GROUP else 0}
@@ -1836,23 +2172,31 @@ for o in scene.objects:
     tris = 0
     for poly in em.polygons:
         tris += max(0, len(poly.vertices) - 2)
-    stats["parts"][o.name] = {"tris": tris, "uv": bool(o.data.uv_layers)}
+    volume, area, centroid = _mesh_measure(em, eo.matrix_world)
+    stats["parts"][o.name] = {"tris": tris, "uv": bool(o.data.uv_layers),
+                              "volume_m3": round(volume, 6),
+                              "area_m2": round(area, 6),
+                              "centroid_m": [round(v, 4) for v in centroid]}
     stats["total_tris"] += tris
     eo.to_mesh_clear()
 with open(os.path.join(OUT, D["slug"] + ".stats.json"), "w") as fh:
     json.dump(stats, fh, indent=2)
 print("DS_STATS total_tris", stats["total_tris"])
+_ds_event("task_completed", "measure")
 
 for cam in D["cameras"]:
+    _ds_event("task_started", "camera:" + cam["name"])
     cam_data = bpy.data.cameras.new(cam["name"])
     cam_obj = bpy.data.objects.new(cam["name"], cam_data)
     scene.collection.objects.link(cam_obj)
     cam_obj.location = tuple(v / 100.0 for v in cam["position_cm"])
     look_at(cam_obj, tuple(v / 100.0 for v in cam["look_at_cm"]))
+    _ds_event("task_completed", "camera:" + cam["name"])
 
 if D["game_ready"]:
     mesh_objs = [o for o in scene.objects if o.type == "MESH"]
     for ratio, suffix in ((0.5, "lod1"), (0.25, "lod2")):
+        _ds_event("task_started", "export-" + suffix)
         lod_path = os.path.join(OUT, D["slug"] + "_" + suffix + ".glb")
         # LOD export (v1.10, N53): DECIMATE in the stack, evaluated
         # by the exporter. The exporter special-cases armatures, so
@@ -1885,6 +2229,8 @@ if D["game_ready"]:
             mod.show_viewport = viewport
             mod.show_render = render
         print("DS_LOD", lod_path)
+        _ds_event("task_completed", "export-" + suffix)
+    _ds_event("task_started", "export-collision")
     ucx_objs = []
     for part in D["parts"]:
         mn = [v / 100.0 for v in part["min"]]
@@ -1917,13 +2263,18 @@ if D["game_ready"]:
     bpy.ops.export_scene.gltf(filepath=collision_path, export_format="GLB", use_selection=True)
     bpy.ops.object.select_all(action="DESELECT")
     print("DS_COLLISION", collision_path)
+    _ds_event("task_completed", "export-collision")
 
+_ds_event("task_started", "export-glb")
 glb_path = os.path.join(OUT, D["slug"] + ".glb")
 bpy.ops.export_scene.gltf(filepath=glb_path, export_format="GLB")
 print("DS_GLB", glb_path)
+_ds_event("task_completed", "export-glb")
+_ds_event("task_started", "save-blend")
 blend_path = os.path.join(OUT, D["slug"] + ".blend")
 bpy.ops.wm.save_as_mainfile(filepath=blend_path)
 print("DS_BLEND", blend_path)
+_ds_event("task_completed", "save-blend")
 print("DS_DONE")
 '''
 
@@ -2001,6 +2352,7 @@ import bpy, os
 D = __PAYLOAD__
 OUT = D["out"]
 os.makedirs(OUT, exist_ok=True)
+__LIVE_EVENT_HELPER__
 
 blend_path = os.path.join(OUT, D["slug"] + ".blend")
 bpy.ops.wm.open_mainfile(filepath=blend_path)
@@ -2018,8 +2370,10 @@ if scene.render.engine == "CYCLES":
 scene.render.resolution_x = int(D["res"])
 scene.render.resolution_y = int(int(D["res"]) * 0.75)
 scene.render.image_settings.file_format = "PNG"
+_ds_event("task_completed", "open-render-scene")
 
 for cam in D["cameras"]:
+    _ds_event("task_started", "render:" + cam["file"], phase="rendering")
     cam_obj = scene.objects.get(cam["name"])
     if cam_obj is None:
         raise RuntimeError("camera not found in the built scene: " + str(cam["name"]))
@@ -2027,6 +2381,7 @@ for cam in D["cameras"]:
     scene.render.filepath = os.path.join(OUT, cam["file"])
     bpy.ops.render.render(write_still=True)
     print("DS_RENDER", scene.render.filepath)
+    _ds_event("task_completed", "render:" + cam["file"])
 print("DS_DONE")
 '''
 
@@ -2285,17 +2640,36 @@ class _BlenderStream:
     with fraction relative to the export stage, 0.0 to 1.0.
     """
 
-    def __init__(self, progress, expected_renders: int):
+    def __init__(self, progress, expected_renders: int, event_sink=None):
         self._progress = progress
+        self._event_sink = event_sink
         self._expected = max(1, expected_renders)
         self._saved = 0
         self._best = 0.0
         self._last_sent = 0.0
 
+    def _event(self, line: str) -> dict | None:
+        row = live_work.parse_stream_line(line)
+        if row is not None and self._event_sink is not None:
+            # Immediate, before any progress throttling: this is the
+            # live record, not a replay after Blender exits.
+            self._event_sink(row)
+        return row
+
     def build_line(self, line: str) -> None:
+        row = self._event(line)
+        if row is not None:
+            self._send(str(row.get("label") or row.get("event")), 0.1)
+            return
         self._send(line, 0.1)
 
     def render_line(self, line: str) -> None:
+        row = self._event(line)
+        if row is not None:
+            frac = 0.25 + 0.75 * (self._saved / self._expected)
+            self._send(str(row.get("label") or row.get("event")), frac,
+                       force=row.get("event") == "task_completed")
+            return
         saved = "Saved:" in line
         if saved:
             self._saved += 1
@@ -2318,7 +2692,9 @@ class _BlenderStream:
 
 def export_blender_with_build_script(desc: dict, out_dir: Path,
                                      build_script_fn, kind_word: str,
-                                     cancel=None, progress=None) -> list[str]:
+                                     cancel=None, progress=None,
+                                     live_context=None, live_tasks=None,
+                                     event_sink=None) -> list[str]:
     """The shared two-phase Blender run (v1.7, T26): the scene exporter
     and the character exporter differ only in the build script they
     run and the word their error messages use - everything else
@@ -2345,10 +2721,17 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
             "and run the build again.")
     out_dir.mkdir(parents=True, exist_ok=True)
     slug = _slug(desc["name"])
-    build_script = build_script_fn(desc, out_dir, slug)
+    if live_context is not None:
+        build_script = build_script_fn(
+            desc, out_dir, slug, live_context=live_context,
+            live_tasks=live_tasks)
+    else:
+        build_script = build_script_fn(desc, out_dir, slug)
     build_path = out_dir / f"{slug}.blender.py"
     build_path.write_text(build_script, encoding="utf-8")
-    render_script = generate_render_script(desc, out_dir, slug)
+    render_script = generate_render_script(
+        desc, out_dir, slug, live_context=live_context,
+        live_tasks=live_tasks)
     render_path = out_dir / f"{slug}.render.py"
     render_path.write_text(render_script, encoding="utf-8")
 
@@ -2361,10 +2744,28 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
         if stale.exists():
             stale.unlink()
 
-    stream = _BlenderStream(progress, len(_render_outputs(desc, slug)))
+    stream = _BlenderStream(progress, len(_render_outputs(desc, slug)),
+                            event_sink=event_sink)
+    task_by_id = {str(item["id"]): item for item in (live_tasks or [])}
+
+    def host_event(event, task_id=None, detail=None, phase=None):
+        if event_sink is None or live_context is None:
+            return
+        item = task_by_id.get(str(task_id), {}) if task_id else {}
+        event_sink({
+            **live_context, "event": event, "lane": item.get("lane"),
+            "task_id": task_id, "task_kind": item.get("kind"),
+            "label": item.get("label"), "part_id": item.get("part_id"),
+            "location_cm": item.get("location_cm"),
+            "spatial": bool(item.get("spatial")), "phase": phase,
+            "detail": detail or "", "source": "skullpt-export",
+            "source_sequence": None, "source_time": time.time(),
+            "data": {},
+        })
 
     # Phase one: build. The build script ignores DS_ENGINE, but the
     # runner needs a value; EEVEE is the name it has always carried.
+    host_event("task_started", "start-blender")
     build_log = _run_blender(exe, build_path, "BLENDER_EEVEE_NEXT", timeout=1200,
                              cancel=cancel, on_line=stream.build_line)
     build_expected = _build_outputs(desc, slug)
@@ -2382,6 +2783,7 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
     render = desc.get("render") or {}
     engine_setting = render.get("engine", "auto")
     probe_note = ""
+    host_event("task_started", "render-engine")
     if engine_setting == "cycles":
         engine_used = "CYCLES"
     elif engine_setting == "eevee":
@@ -2391,7 +2793,10 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
         probe_note = ("EEVEE probe: "
                       + ("EEVEE renders on this machine" if engine_used == "BLENDER_EEVEE_NEXT"
                          else "EEVEE cannot render here, Cycles chosen") + ". ")
+    host_event("task_completed", "render-engine",
+               detail=f"Using {engine_used}.")
     timeout = 600 if engine_used == "BLENDER_EEVEE_NEXT" else 1500
+    host_event("task_started", "open-render-scene")
     render_log = _run_blender(exe, render_path, engine_used, timeout=timeout,
                               cancel=cancel, on_line=stream.render_line)
     render_expected = _render_outputs(desc, slug)
@@ -2401,7 +2806,12 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
         # give (or hangs waiting for one). Cycles on CPU always can -
         # slower, but the renders are real. Only the render phase
         # re-runs; the build stands (P3).
+        host_event("task_started", "render-engine",
+                   detail="EEVEE renders did not land. Switching to Cycles.")
         engine_used = "CYCLES"
+        host_event("task_completed", "render-engine",
+                   detail="Using CYCLES after the EEVEE fallback.")
+        host_event("task_started", "open-render-scene")
         render_log = _run_blender(exe, render_path, engine_used, timeout=1500,
                                   cancel=cancel, on_line=stream.render_line)
         render_landed = _landed(out_dir, render_expected)
@@ -2430,7 +2840,8 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
 
 
 def export_blender_scene(desc: dict, out_dir: Path,
-                         cancel=None, progress=None) -> list[str]:
+                         cancel=None, progress=None, live_context=None,
+                         live_tasks=None, event_sink=None) -> list[str]:
     """Exporter entry point: (desc, out_dir) -> output file names.
 
     Two phases (P3): the build script runs once (geometry, stats,
@@ -2451,4 +2862,7 @@ def export_blender_scene(desc: dict, out_dir: Path,
     job.
     """
     return export_blender_with_build_script(desc, out_dir, generate_script, "scene",
-                                            cancel=cancel, progress=progress)
+                                            cancel=cancel, progress=progress,
+                                            live_context=live_context,
+                                            live_tasks=live_tasks,
+                                            event_sink=event_sink)

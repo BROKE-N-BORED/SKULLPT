@@ -41,6 +41,7 @@ from . import governor
 from .blender_export import resolve_material
 from .expand import expand_parts
 from .jobs import Job
+from .statue_geometry import custom_mesh
 from .viewer import scene_data, upsert_camera
 
 try:
@@ -202,6 +203,41 @@ def _extrude_tris(mn, sz, profile) -> list:
     return tris
 
 
+def _profile_tris(mn, sz, profile, taper=None) -> list:
+    # Side-profile sweep preview (v1.19, C1): fan caps like the
+    # extrude preview - exact for convex silhouettes, approximated
+    # for concave ones (the Blender build is the authority).
+    prof = [(float(p[0]), float(p[1])) for p in profile]
+    n = len(prof)
+    taper = taper or [1.0, 1.0]
+    cx = sum(p[0] for p in prof) / n
+    cz = sum(p[1] for p in prof) / n
+
+    def ring(scale, y):
+        return [(mn[0] + cx + (x - cx) * scale, y,
+                 mn[2] + cz + (z - cz) * scale) for x, z in prof]
+
+    near = ring(float(taper[0]), mn[1])
+    far = ring(float(taper[1]), mn[1] + sz[1])
+    tris: list = []
+    for i in range(1, n - 1):
+        tris.append((near[0], near[i], near[i + 1]))
+        tris.append((far[0], far[i + 1], far[i]))
+    for i in range(n):
+        j = (i + 1) % n
+        _quad(tris, near[i], far[i], far[j], near[j])
+    return tris
+
+
+def _wedge_tris(mn, sz, flip_x=False) -> list:
+    # Triangular prism preview (v1.19, C4): a 3-point profile sweep.
+    if flip_x:
+        prof = [[0.0, 0.0], [sz[0], 0.0], [0.0, sz[2]]]
+    else:
+        prof = [[0.0, 0.0], [sz[0], 0.0], [sz[0], sz[2]]]
+    return _profile_tris(mn, sz, prof)
+
+
 def _lathe_tris(mn, sz, profile, segments: int = 20) -> list:
     cx, cy, z0 = mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2]
     prof = [(float(p[0]), float(p[1])) for p in profile]
@@ -267,6 +303,16 @@ def _tube_tris(path, radius: float, segments: int = 10) -> list:
     return tris
 
 
+def _custom_tris(mn, sz, box: dict) -> list:
+    mesh = custom_mesh(mn, sz, box) or {}
+    verts = [tuple(point) for point in mesh.get("verts_cm", [])]
+    tris = []
+    for face in mesh.get("faces", []):
+        for i in range(1, len(face) - 1):
+            tris.append((verts[face[0]], verts[face[i]], verts[face[i + 1]]))
+    return tris
+
+
 def mesh_for_box(box: dict, src: dict, node_tris=None) -> dict:
     """Triangles + color for one normalized scene box.
 
@@ -289,10 +335,16 @@ def mesh_for_box(box: dict, src: dict, node_tris=None) -> dict:
         tris = _sphere_tris(mn, sz)
     elif shape == "extrude" and box.get("profile"):
         tris = _extrude_tris(mn, sz, box["profile"])
+    elif shape == "profile" and box.get("profile"):
+        tris = _profile_tris(mn, sz, box["profile"], box.get("taper"))
+    elif shape == "wedge":
+        tris = _wedge_tris(mn, sz, box.get("flip_x"))
     elif shape == "lathe" and box.get("profile"):
         tris = _lathe_tris(mn, sz, box["profile"])
     elif shape == "tube" and box.get("path"):
         tris = _tube_tris(box["path"], float(box.get("radius") or 2))
+    elif shape in ("shard", "swirl"):
+        tris = _custom_tris(mn, sz, box)
     else:
         tris = _box_tris(mn, sz)
     color, _, _ = resolve_material(src)
@@ -580,6 +632,28 @@ def pick_mesh(meshes, origin, direction) -> str | None:
 
 if QT_AVAILABLE:
 
+    class _LiveMarkerOverlay(QtWidgets.QWidget):
+        """Transparent cursor layer above the OpenGL viewport.
+
+        QPainter inside this legacy compatibility-profile GL frame
+        darkened the whole scene in the real proof. A native child
+        widget keeps the model and the truthful task cursors separate.
+        """
+
+        def __init__(self, viewport):
+            super().__init__(viewport)
+            self._viewport = viewport
+            self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+            self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
+            self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+
+        def paintEvent(self, _event) -> None:  # noqa: N802 - Qt naming
+            if not self._viewport._live_markers:
+                return
+            painter = QtGui.QPainter(self)
+            self._viewport._draw_live_markers(painter)
+            painter.end()
+
     class LiveRenderWidget(QOpenGLWidget):
         """A real OpenGL viewport: the description's parts as 3D shapes,
         free orbit / pan / zoom camera, grid + axes. No web tech."""
@@ -608,6 +682,11 @@ if QT_AVAILABLE:
             # {part_id: (r, g, b)}; consulted at draw time, never
             # written into the cached scene.
             self._color_overrides: dict = {}
+            # Live statue work: None shows the whole scene. A set
+            # shows only parts whose backend task completed. Markers
+            # come only from active event-record tasks.
+            self._visible_parts: set[str] | None = None
+            self._live_markers: list[dict] = []
             self._press_pos: QtCore.QPoint | None = None
             self._last_pick_pos: QtCore.QPoint | None = None
             # Orbit camera: target + distance + azimuth/elevation (degrees).
@@ -617,6 +696,9 @@ if QT_AVAILABLE:
             self.elevation = 29.0
             self._drag_button: QtCore.Qt.MouseButton | None = None
             self._drag_pos: QtCore.QPoint | None = None
+            self._marker_overlay = _LiveMarkerOverlay(self)
+            self._marker_overlay.setGeometry(self.rect())
+            self._marker_overlay.raise_()
 
         # -- picking ----------------------------------------------------
         def set_selected_part(self, part_id: str | None) -> None:
@@ -631,6 +713,30 @@ if QT_AVAILABLE:
         @property
         def hovered_part(self) -> str | None:
             return self._hovered_part
+
+        @property
+        def visible_part_ids(self) -> set[str] | None:
+            return (None if self._visible_parts is None
+                    else set(self._visible_parts))
+
+        @property
+        def live_markers(self) -> list[dict]:
+            return [dict(row) for row in self._live_markers]
+
+        def set_live_work(self, visible_part_ids, markers) -> None:
+            """Show completed parts and active real task markers.
+
+            This deliberately does not move the camera, so orbiting
+            during a build survives every event update.
+            """
+            visible = (None if visible_part_ids is None
+                       else {str(part) for part in visible_part_ids})
+            rows = [dict(row) for row in (markers or [])]
+            if visible != self._visible_parts or rows != self._live_markers:
+                self._visible_parts = visible
+                self._live_markers = rows
+                self.update()
+                self._marker_overlay.update()
 
         def set_color_override(self, part_id: str,
                                rgb: tuple[float, float, float] | None
@@ -667,8 +773,10 @@ if QT_AVAILABLE:
                          far_world.z() - near_world.z())
             length = math.sqrt(sum(v * v for v in direction)) or 1.0
             direction = tuple(v / length for v in direction)
-            return pick_mesh(self._scene["meshes"],
-                             self.camera_position(), direction)
+            meshes = [mesh for mesh in self._scene["meshes"]
+                      if self._visible_parts is None
+                      or mesh["id"] in self._visible_parts]
+            return pick_mesh(meshes, self.camera_position(), direction)
 
         # -- scene ------------------------------------------------------
         def set_scene(self, desc: dict | None, mesh_dirs=None) -> None:
@@ -676,6 +784,8 @@ if QT_AVAILABLE:
                            if desc else None)
             self._selected_part: str | None = None
             self._color_overrides = {}
+            self._visible_parts = None
+            self._live_markers = []
             self.frame()
             self.update()
 
@@ -768,6 +878,11 @@ if QT_AVAILABLE:
             if self._gl is not None:
                 self._gl.glViewport(0, 0, max(1, width), max(1, height))
 
+        def resizeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+            super().resizeEvent(event)
+            self._marker_overlay.setGeometry(self.rect())
+            self._marker_overlay.raise_()
+
         def _matrices(self):
             """The projection + view matrices paintGL draws with, shared
             with pick() so the ray matches the picture."""
@@ -787,6 +902,23 @@ if QT_AVAILABLE:
             gl = self._gl
             if gl is None:
                 return
+            self._paint_gl_scene(gl)
+            if self._live_markers:
+                self._marker_overlay.update()
+
+        def _paint_gl_scene(self, gl) -> None:
+            # QPainter cursor overlays change native GL state. Restore
+            # the viewport state every frame instead of trusting the
+            # state initializeGL left behind.
+            gl.glEnable(0x0B71)  # GL_DEPTH_TEST
+            gl.glEnable(0x0B50)  # GL_LIGHTING
+            gl.glEnable(0x4000)  # GL_LIGHT0
+            gl.glEnable(0x0B57)  # GL_COLOR_MATERIAL
+            gl.glLightModelfv(0x0B53, (0.35, 0.35, 0.35, 1.0))
+            gl.glLightModelf(0x0B52, 1.0)
+            gl.glLightfv(0x4000, 0x1201, (0.9, 0.9, 0.9, 1.0))
+            gl.glLightfv(0x4000, 0x1200, (0.15, 0.15, 0.15, 1.0))
+            gl.glClearColor(0.09, 0.09, 0.10, 1.0)
             gl.glClear(0x00004000 | 0x00000100)  # COLOR + DEPTH
             proj, view = self._matrices()
             gl.glMatrixMode(0x1701)  # PROJECTION
@@ -839,6 +971,9 @@ if QT_AVAILABLE:
                     gl.glBlendFunc(0x0302, 0x0303)  # SRC_ALPHA, ONE_MINUS_SRC_ALPHA
                     gl.glDepthMask(False)
                 for mesh in meshes:
+                    if (self._visible_parts is not None
+                            and mesh["id"] not in self._visible_parts):
+                        continue
                     if mesh["glass"] != glass_pass:
                         continue
                     r, g, b = self._color_overrides.get(mesh["id"],
@@ -864,13 +999,80 @@ if QT_AVAILABLE:
                     gl.glDepthMask(True)
                     gl.glDisable(0x0BE2)
 
+        def _project(self, location):
+            proj, view = self._matrices()
+            point = (proj * view).map(QtGui.QVector3D(
+                float(location[0]), float(location[1]), float(location[2])))
+            return QtCore.QPointF(
+                (point.x() + 1.0) * self.width() / 2.0,
+                (1.0 - point.y()) * self.height() / 2.0), point
+
+        def _draw_live_markers(self, painter) -> None:
+            """Coloured cursors for active tasks, at their real locations.
+
+            There is no timer or decorative motion here. If the event
+            record has no active spatial task, this draws nothing. A
+            location outside the current camera is not clamped to a
+            false point; the activity list still names that work.
+            """
+            if not self._live_markers:
+                return
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            font = painter.font()
+            font.setPointSizeF(max(8.0, font.pointSizeF() - 1.0))
+            font.setBold(True)
+            painter.setFont(font)
+            for marker in self._live_markers:
+                location = marker.get("location_cm")
+                if not location or len(location) != 3:
+                    continue
+                point, clip = self._project(location)
+                if (clip.z() < -1.0 or clip.z() > 1.0
+                        or point.x() < 0 or point.x() > self.width()
+                        or point.y() < 0 or point.y() > self.height()):
+                    continue
+                color = QtGui.QColor(str(marker.get("color") or "#f5a623"))
+                painter.setPen(QtGui.QPen(QtGui.QColor("#111114"), 1.5))
+                painter.setBrush(color)
+                painter.drawEllipse(point, 4.0, 4.0)
+                cursor = QtGui.QPolygonF([
+                    point,
+                    point + QtCore.QPointF(15, 15),
+                    point + QtCore.QPointF(8.5, 15.5),
+                    point + QtCore.QPointF(13, 25),
+                    point + QtCore.QPointF(7.5, 27),
+                    point + QtCore.QPointF(3.5, 17.5),
+                    point + QtCore.QPointF(-2, 22),
+                ])
+                painter.drawPolygon(cursor)
+                subject = marker.get("part_id") or marker.get("label") or "work"
+                text = f"{marker.get('worker') or 'Worker'}: {subject}"
+                if marker.get("phase"):
+                    text += f" ({marker['phase']})"
+                metrics = painter.fontMetrics()
+                width = min(self.width() - 8,
+                            metrics.horizontalAdvance(text) + 28)
+                text = metrics.elidedText(
+                    text, QtCore.Qt.ElideRight, max(20, width - 12))
+                x = min(max(4.0, point.x() + 14.0),
+                        max(4.0, self.width() - width - 4.0))
+                y = min(max(4.0, point.y() + 18.0),
+                        max(4.0, self.height() - 26.0))
+                rect = QtCore.QRectF(x, y, width, 22)
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(color)
+                painter.drawRoundedRect(rect, 6, 6)
+                painter.setPen(QtGui.QColor("#111114"))
+                painter.drawText(rect, QtCore.Qt.AlignCenter, text)
+
         def _draw_selection(self, gl) -> None:
             """The selected part's edges in the identity amber."""
             if not self._scene or not self._selected_part:
                 return
             mesh = next((m for m in self._scene["meshes"]
                          if m["id"] == self._selected_part), None)
-            if mesh is None:
+            if mesh is None or (self._visible_parts is not None
+                                and mesh["id"] not in self._visible_parts):
                 return
             r, g, b = _selection_rgb()
             gl.glDisable(0x0B50)  # LIGHTING off for the outline
@@ -1058,6 +1260,7 @@ if QT_AVAILABLE:
                     ("jobs", "layout-grid", "Jobs"),
                     ("render", "box", "Render"),
                     ("character", "user", "Character Studio"),
+                    ("statue", "layers", "Statue Stages"),
                     ("images", "image", "Images"),
                     ("library", "library", "Library"),
                     ("recipes", "copy", "Recipes"),
@@ -1325,6 +1528,7 @@ if QT_AVAILABLE:
             for name, label in (
                     ("jobs", "Jobs"), ("render", "Render"),
                     ("character", "Character Studio"),
+                    ("statue", "Statue Stages"),
                     ("images", "Images"), ("library", "Library"),
                     ("recipes", "Recipes"), ("addons", "Blender Add-ons"),
                     ("settings", "Settings")):
@@ -1387,6 +1591,10 @@ if QT_AVAILABLE:
                     window = self._render_window
                 elif name == "character":
                     window = CharacterWindow(self, self.workspace)
+                elif name == "statue":
+                    from .qtstatue import StatueStagesWindow
+
+                    window = StatueStagesWindow(self, self.workspace)
                 elif name == "images":
                     window = ImagesWindow(self, self.workspace)
                 elif name == "library":
@@ -1404,7 +1612,7 @@ if QT_AVAILABLE:
                 else:
                     return
                 self._child_windows[name] = window
-            if name in ("render", "character"):
+            if name in ("render", "character", "statue"):
                 window.set_job(self._selected)
             else:
                 refresh = getattr(window, "refresh", None)
@@ -2033,7 +2241,7 @@ if QT_AVAILABLE:
                 else:
                     self._log("Bench", f"{label}: failed - {run['detail']}")
             self._refresh()
-            for name in ("images", "library"):
+            for name in ("images", "library", "statue"):
                 window = self._child_windows.get(name)
                 if window is not None and window.isVisible():
                     window.refresh()

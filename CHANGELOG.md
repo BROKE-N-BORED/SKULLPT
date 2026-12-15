@@ -1,5 +1,148 @@
 # SKULLPT — Changelog
 
+## Unreleased - Live visible work (in the tree, not a release)
+
+Statue stage builds now write a structured event record in the exact
+attempt folder while the backend runs. Blender streams flushed events
+for scene setup, each part and its material phase, boolean cuts,
+lighting, measuring, cameras, exports, render setup, and each render;
+SKULLPT adds physics, machine checks, the game-ready gate, critic,
+cancel, failure, and Library filing. The Statue Stages window shows a
+native live viewport beside the final render. A part appears only
+after its backend task completes. A coloured cursor appears only for
+an active spatial task and points at that task's real location.
+Blender geometry and rendering remain sequential, so the window does
+not invent simultaneous agents. Activity shows queued, working, done,
+failed, cancelled, and skipped work, and the record reconstructs the
+same state after the window reopens. The version stays 1.19; this is
+local unreleased work.
+
+## Unreleased - Statue stages (in the tree, not a release)
+
+Scene jobs can use a five-stage statue pipeline: clay Anatomy, clay
+Detail, clay Effects, real-material Color, and Presentation on a
+display base. The native Statue Stages window has Stages and Part
+stages tabs, one open stage, a saved snapshot for every attempt,
+keep or redo before the next stage unlocks, background Blender work
+with progress and cancel, and Library filing with front, side, back,
+and close-up renders. Redo and description changes preserve old
+attempts and mark dependent work stale.
+
+Descriptions gain backward-compatible `statue_stages` and part
+`stage` fields; unmarked parts are anatomy. Real `shard` and `swirl`
+geometry is shared by Blender, the viewport preview, and triangle
+estimates. Imported and cloud meshes are refused plainly because one
+mesh cannot yet be split into anatomy, detail, and effects. The
+version stays 1.19; this change has not been assigned or shipped as
+a release.
+
+## Unreleased - Settings tabs (in the tree, not a release)
+
+Settings is compartmentalized into Engines, Keys, Render, and
+Workspace tabs instead of one long scroll. Engines keeps the status
+rows and Setup check; Keys keeps the Gemini key, Groq key, and
+Hugging Face token together; Render keeps the workspace render
+defaults with the critic build check; Workspace keeps the folder
+choice with backup. The controls, validation, saves, status
+messages, worker threads, and routes are the same. Each tab has a
+contained scroll safety net for a smaller saved window.
+
+The same sweep found one other genuine stacked-scroll case: the
+Render window side panel. It now has Parts, Renders, and Settings
+tabs, with the viewport always visible and the same part editor,
+render thumbnails, job render settings, and bake action. Natural
+lists and single-topic forms were left alone. The version stays
+1.19 here because that number is already used and this change has
+not been assigned or shipped as a release.
+
+## Unreleased - P2-14 parts physics (in the tree, not a release)
+
+Parts can now carry their real physical properties, so a model
+stops being just a shape: an optional `physics` block on any part
+names its material class (a density table: steel, cast iron,
+aluminium, glass, carbon fibre, rubber, plastic, magnesium and
+more, kg/m^3), whether it is solid or a shell with a wall
+thickness, an optional measured density or mass override, and a
+`mount` declaring which part it assembles onto. Validation
+refuses unknown material classes, bad walls, mounts to parts
+that do not exist, and mount cycles. At build time the exporter
+measures every mesh (signed volume, surface area, centroid), a
+physics stage computes each part's mass - volume x density for
+solids, area x wall x density for sheet parts - writes mass,
+centroid and material class into the exported GLB as node extras
+any consumer can read without SKULLPT, and reports the whole
+assembly: total mass, centre of gravity, and the front/rear
+axle split read off the wheel parts. Parts without a block
+export exactly as before and are listed as having no physics
+data; the game-ready gate verifies the extras landed and can
+check the assembly against a declared expected mass. Applied
+to a copy of the Mustang V4 job: all 107 nodes carry physics -
+the dry modelled assembly totals 1,393.5 kg at a 53.6/46.4
+split with a 0.529 m CG height, against the real S650 GT's
+1,690 kg curb and ~54/46; the gap is the content the V4 model
+does not carry (battery, rear seat, HVAC, harness, fluids,
+accessories), accounted for in the job's report.
+
+## v1.19 - 2026-11-30 - Car-body shapes (C1-C5)
+
+Ordered by Joshua 2026-11-30: "Grow SKULLPT: add car-body shapes
+to it, then rebuild the Mustang there." The order came out of the
+v2 Mustang body job (mustang-gt-s650-body-v2-skullpt): the shape
+vocabulary was boxes and full ellipsoids only, so the haunches
+rendered as eggs stuck on the flanks and the glasshouse as an egg
+under a floating roof slab. The missing pieces were named from
+that failure, and this round adds exactly them - geometry
+vocabulary, no new window, no new chrome.
+
+- C1: profile extrusion. A new part shape, `profile`: profile_cm
+  is a list of [x, z] points - the SIDE silhouette, x along the
+  part, z up - swept along the part's width (size_cm is
+  [x span, width, z span]; position_cm is the min corner in x/z
+  and the near face in y). An optional `taper: [near, far]`
+  scales the far ring's points around the profile centroid, so a
+  greenhouse can narrow and a haunch can swell. Winding is
+  normalised from the signed area, so a silhouette written in
+  either direction builds with outward normals. This is the
+  car-body op: body sides, greenhouses and fender shapes are all
+  one profile each.
+- C2: boolean subtract. Any part may carry `subtract`: a list of
+  cutters (box by min corner + size_cm, cylinder by centre +
+  radius_cm/depth_cm/axis, profile by min corner + profile_cm
+  swept width_cm along Y), positioned in scene cm and cut out of
+  the part with Blender's EXACT boolean, applied during the build
+  so the GLB carries the real openings. Wheel arches are one
+  cylinder cutter per arch straight through the body; a grille
+  mouth is a box or profile cutter. Cutters are never rendered
+  or exported. Repeat and mirror move a part's cutters with it
+  (C5).
+- C3: bevel on every shape. bevel_cm used to reach only box and
+  extrude parts; written on a cylinder, lathe, tube, profile or
+  wedge part it was silently dropped and the part kept its razor
+  edges. It now applies to every shape (an explicit bevel still
+  replaces the default softening; 0 still means sharp).
+- C4: wedge. A triangular-prism part shape from size_cm alone -
+  the high edge stands at +X, `flip_x` puts it at -X. Splitters,
+  spoiler blades, hood power domes. Built as a 3-point profile
+  extrusion, so it shares C1's winding and UV rules.
+- C5: the supporting cast stays honest. The triangle estimates
+  count the new shapes (profile 4n-4, wedge 8; cutters are not
+  counted - a cut removes material and adds only a ring of faces
+  around the opening, so like bevels the estimate stays a lower
+  bound and the game-ready gate enforces the exact post-build
+  count). The Live Render Window preview draws profiles and
+  wedges too, taper included. A hemisphere/dome shape was
+  considered and skipped: lathe already turns one from an arc
+  profile, and a scaled sphere half-buried does the rest - no new
+  vocabulary for what the old vocabulary already says.
+
+Tests: tests/test_v29.py - validation for the new fields, the
+estimates, expansion (cutters ride repeat/mirror, profile
+silhouettes flip on x mirrors, wedge flips toggle), payload and
+script tokens, viewport preview geometry, and a real-Blender
+cycle that builds a profile body, cuts an arch through it, and
+proves the cut from the build stats (the cut body carries the
+hole's inner wall; the uncut body is exactly its estimate).
+
 ## v1.18 - 2026-11-21 - The Blender add-on manager (F1-F6)
 
 Also in this version, a fix found 2026-11-26 before v1.18 shipped:

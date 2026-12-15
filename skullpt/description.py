@@ -17,9 +17,18 @@ import re
 from pathlib import Path
 
 from . import materials as materials_mod
+from . import physics as physics_mod
 
 KINDS = ("ui_component", "website", "graphic", "character", "scene", "project")
-SHAPES = ("box", "cylinder", "sphere", "extrude", "lathe", "tube")
+SHAPES = ("box", "cylinder", "sphere", "extrude", "lathe", "tube",
+          "profile", "wedge", "shard", "swirl")
+# Statue-stage part roles. A part with no stage is anatomy, so every
+# description written before statue stages keeps its exact meaning.
+PART_STAGES = ("anatomy", "detail", "effects")
+# Boolean cutters (v1.19, C2): the shapes a part's "subtract" list
+# may use. A cutter is geometry built only to be cut out of its part
+# (wheel arches, grille openings) - it is never rendered or exported.
+CUTTER_SHAPES = ("box", "cylinder", "profile")
 TEXTURES = ("none", "wood_grain", "brushed_metal", "worn_leather")
 # Render engines the Blender exporter knows (v1.6, T25): "auto" probes
 # EEVEE and falls back to Cycles when it cannot run; the other two
@@ -101,6 +110,59 @@ class DescriptionError(ValueError):
     """Raised when a Description File is invalid; message lists every problem."""
 
 
+def _is_vec3(value) -> bool:
+    return (isinstance(value, list) and len(value) == 3
+            and all(isinstance(v, (int, float)) for v in value))
+
+
+def _is_profile2d(value, minimum: int) -> bool:
+    return (isinstance(value, list) and len(value) >= minimum and all(
+        isinstance(pt, list) and len(pt) == 2
+        and all(isinstance(v, (int, float)) for v in pt)
+        for pt in value))
+
+
+def _validate_cutter(cutter, where: str) -> list[str]:
+    """Problems with one boolean cutter (v1.19, C2). A cutter carries
+    the same geometry fields as the part shape it mimics, positioned
+    in scene cm: box cutters by min corner + size_cm, cylinder
+    cutters by CENTRE position_cm + radius_cm/depth_cm/axis, profile
+    cutters by min corner + profile_cm swept width_cm along Y."""
+    problems: list[str] = []
+    if not isinstance(cutter, dict):
+        return [f"{where} must be an object"]
+    cshape = cutter.get("shape")
+    if cshape not in CUTTER_SHAPES:
+        problems.append(
+            f"{where}.shape must be one of {CUTTER_SHAPES}, got {cshape!r}")
+        return problems
+    if not _is_vec3(cutter.get("position_cm")):
+        problems.append(f"{where} needs position_cm: [x, y, z] numbers")
+    if cshape == "box":
+        if not _is_vec3(cutter.get("size_cm")):
+            problems.append(f"{where} (box cutter) needs size_cm: [x, y, z] numbers")
+    elif cshape == "cylinder":
+        for key in ("radius_cm", "depth_cm"):
+            val = cutter.get(key)
+            if not isinstance(val, (int, float)) or val <= 0:
+                problems.append(
+                    f"{where} (cylinder cutter) {key} must be a positive number")
+        axis = cutter.get("axis")
+        if axis is not None and axis not in ("x", "y", "z"):
+            problems.append(
+                f"{where} (cylinder cutter) axis must be 'x', 'y' or 'z'")
+    elif cshape == "profile":
+        if not _is_profile2d(cutter.get("profile_cm"), 3):
+            problems.append(
+                f"{where} (profile cutter) needs profile_cm: "
+                "a list of at least 3 [x, z] points")
+        width = cutter.get("width_cm")
+        if not isinstance(width, (int, float)) or width <= 0:
+            problems.append(
+                f"{where} (profile cutter) width_cm must be a positive number")
+    return problems
+
+
 def validate(desc: dict) -> list[str]:
     """Return a list of problems with `desc` (empty list = valid)."""
     problems: list[str] = []
@@ -112,6 +174,11 @@ def validate(desc: dict) -> list[str]:
     kind = desc.get("kind")
     if kind is not None and kind not in KINDS:
         problems.append(f"kind must be one of {KINDS}, got {kind!r}")
+    statue_stages = desc.get("statue_stages")
+    if statue_stages is not None and not isinstance(statue_stages, bool):
+        problems.append("statue_stages must be true or false")
+    elif statue_stages and kind != "scene":
+        problems.append("statue_stages is only for kind 'scene'")
     parts = desc.get("parts")
     if parts is not None:
         # A character job may have no prop parts at all (v1.7, T26) -
@@ -166,6 +233,79 @@ def validate(desc: dict) -> list[str]:
                     radius = part.get("radius_cm", 2)
                     if not isinstance(radius, (int, float)) or radius <= 0:
                         problems.append(f"parts[{i}] ({pid!r}) radius_cm must be a positive number")
+                if shape == "profile":
+                    # Side-profile extrusion (v1.19, C1): profile_cm
+                    # points are [x, z] - x along the part, z up -
+                    # relative to position_cm (the min corner in x/z;
+                    # position y is the near face). size_cm is
+                    # [x span, width, z span]. "taper" optionally
+                    # scales the far ring around the profile centroid.
+                    if not _is_profile2d(part.get("profile_cm"), 3):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) shape=profile needs profile_cm: "
+                            "a list of at least 3 [x, z] points (x along the "
+                            "part, z up) - the side silhouette")
+                    taper = part.get("taper")
+                    if taper is not None and not (
+                            isinstance(taper, list) and len(taper) == 2
+                            and all(isinstance(v, (int, float)) and v > 0
+                                    for v in taper)):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) taper must be "
+                            "[near, far] positive numbers")
+                if shape == "wedge":
+                    flip = part.get("flip_x")
+                    if flip is not None and not isinstance(flip, bool):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) flip_x must be true or false")
+                stage = part.get("stage")
+                if stage is not None and stage not in PART_STAGES:
+                    problems.append(
+                        f"parts[{i}] ({pid!r}) stage must be one of "
+                        f"{PART_STAGES}, got {stage!r}")
+                if shape == "shard":
+                    sides = part.get("sides", 6)
+                    if (not isinstance(sides, int)
+                            or isinstance(sides, bool) or sides < 3):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) sides must be an int >= 3")
+                    lean = part.get("lean_cm", [0, 0])
+                    if not (isinstance(lean, list) and len(lean) == 2
+                            and all(isinstance(v, (int, float))
+                                    and not isinstance(v, bool)
+                                    for v in lean)):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) lean_cm must be [x, y] numbers")
+                    twist = part.get("twist_deg", 18)
+                    if (not isinstance(twist, (int, float))
+                            or isinstance(twist, bool)):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) twist_deg must be a number")
+                if shape == "swirl":
+                    turns = part.get("turns", 1.5)
+                    if (not isinstance(turns, (int, float))
+                            or isinstance(turns, bool) or turns <= 0):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) turns must be a positive number")
+                    radius = part.get("radius_cm", 4)
+                    if (not isinstance(radius, (int, float))
+                            or isinstance(radius, bool) or radius <= 0):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) radius_cm must be a positive number")
+                    clockwise = part.get("clockwise")
+                    if clockwise is not None and not isinstance(clockwise, bool):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) clockwise must be true or false")
+                subtract = part.get("subtract")
+                if subtract is not None:
+                    if not isinstance(subtract, list):
+                        problems.append(
+                            f"parts[{i}] ({pid!r}) subtract must be a list "
+                            "of boolean cutters")
+                    else:
+                        for ci, cutter in enumerate(subtract):
+                            problems.extend(_validate_cutter(
+                                cutter, f"parts[{i}] ({pid!r}) subtract[{ci}]"))
                 bevel = part.get("bevel_cm")
                 if bevel is not None and (not isinstance(bevel, (int, float)) or bevel < 0):
                     problems.append(f"parts[{i}] ({pid!r}) bevel_cm must be a non-negative number")
@@ -207,6 +347,15 @@ def validate(desc: dict) -> list[str]:
                     problems.append(
                         f"parts[{i}].material must be a preset name, "
                         "a #hex string, or a material object")
+                # Physical properties (P2-14): the optional physics
+                # block - material class/density, solid or shell
+                # form, assembly mount. Per-part rules here; mount
+                # parents and cycles are checked on the whole set
+                # below (validate_mounts).
+                physics = part.get("physics")
+                if physics is not None:
+                    problems.extend(physics_mod.validate_physics_block(
+                        physics, f"parts[{i}] ({pid!r})"))
                 # A part ingested from a real mesh carries its measured
                 # mesh data (v1.6, T30): the triangle count is real, not
                 # an estimate, and the budget gate uses it as such.
@@ -226,6 +375,9 @@ def validate(desc: dict) -> list[str]:
                             problems.append(
                                 f"parts[{i}] ({pid!r}) mesh.source must be one of "
                                 f"{MESH_FORMATS}, got {src!r}")
+    if isinstance(parts, list):
+        problems.extend(physics_mod.validate_mounts(
+            [p for p in parts if isinstance(p, dict)]))
     part_ids = {p.get("id") for p in parts if isinstance(p, dict)} if isinstance(parts, list) else set()
     for i, con in enumerate(desc.get("constraints", []) or []):
         if not isinstance(con, dict) or "type" not in con:
@@ -366,6 +518,18 @@ def validate(desc: dict) -> list[str]:
 #   lathe:    R profile points, 20 segments: (R-1)*20 quads + a 20-tri
 #             fan cap at each open end (radius > 0.001)
 #   tube:     n path points, 10 segments: (n-1)*10 quads, no caps
+#   profile:  n-gon side profile swept along Y (v1.19, C1): same
+#             topology as extrude = 4n-4 (taper adds no faces)
+#   wedge:    triangular prism (v1.19, C4): 2 tri caps + 3 side
+#             quads = 8 tris
+#   shard:    irregular base and middle rings plus a point; counted
+#             from the exact generated faces
+#   swirl:    tapered spiral tube with caps; counted from the exact
+#             generated faces
+# Boolean cutters (v1.19, C2) are not counted: a cut REMOVES material
+# and adds only a ring of faces around the opening, so like bevels
+# the estimate stays a lower bound and the game-ready gate enforces
+# the exact post-build count.
 # A shape the exporter falls back to a cube for (missing profile/path,
 # unknown shape) estimates as a cube (12). Bevel modifiers add
 # triangles on top, so the estimate is a LOWER bound: the pre-build
@@ -421,6 +585,24 @@ def estimate_triangles(part: dict) -> int:
             base = (_TUBE_SEGMENTS * 2) * (len(path) - 1)
         else:
             base = 12
+    elif shape == "profile":
+        profile = part.get("profile_cm")
+        if isinstance(profile, list) and len(profile) >= 3:
+            base = 4 * len(profile) - 4
+        else:
+            base = 12
+    elif shape == "wedge":
+        base = 8
+    elif shape in ("shard", "swirl"):
+        from .statue_geometry import custom_mesh, triangle_count
+
+        pos = part.get("position_cm")
+        size = part.get("size_cm")
+        if not (isinstance(pos, list) and len(pos) == 3):
+            pos = [0, 0, 0]
+        if not (isinstance(size, list) and len(size) == 3):
+            size = [100, 60, 100]
+        base = triangle_count(custom_mesh(pos, size, part) or {})
     else:
         base = 12  # box, and anything the exporter falls back to a cube for
     material = part.get("material")
@@ -518,6 +700,11 @@ def summarize(desc: dict) -> str:
             # not as a raw dict the user has to parse
             params["material"] = materials_mod.breadcrumb(
                 params["material"])
+        if isinstance(params.get("physics"), dict):
+            # physics blocks render as one compact line (P2-14),
+            # not as a raw dict either
+            params["physics"] = physics_mod.summary_line(
+                params["physics"])
         detail = ", ".join(f"{k}={v}" for k, v in sorted(params.items()))
         lines.append(f"  - {part['id']} ({part['type']})" + (f": {detail}" if detail else ""))
     if desc.get("cameras"):
