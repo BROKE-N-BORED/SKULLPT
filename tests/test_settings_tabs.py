@@ -518,14 +518,15 @@ class RenderPanelTabTests(_QtCase):
 
 
 class SettingsTabsPaperworkTests(unittest.TestCase):
-    def test_unreleased_change_does_not_reuse_or_bump_v119(self):
+    def test_settings_tabs_ship_in_v120(self):
         changelog = (ROOT / "CHANGELOG.md").read_text()
-        self.assertEqual(__version__, "1.19")
-        self.assertIn("## Unreleased - Settings tabs", changelog)
-        self.assertIn("## Unreleased - P2-14 parts physics", changelog)
-        self.assertLess(
-            changelog.index("## Unreleased - Settings tabs"),
-            changelog.index("## v1.19"))
+        self.assertEqual(__version__, "1.20")
+        self.assertIn("### Settings tabs", changelog)
+        self.assertIn("### P2-14 parts physics", changelog)
+        self.assertLess(changelog.index("## v1.20"),
+                        changelog.index("### Settings tabs"))
+        self.assertLess(changelog.index("### Settings tabs"),
+                        changelog.index("## v1.19"))
 
     def test_help_and_docs_name_the_tabs(self):
         readme = (ROOT / "README.md").read_text()

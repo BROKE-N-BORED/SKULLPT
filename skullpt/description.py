@@ -18,6 +18,8 @@ from pathlib import Path
 
 from . import materials as materials_mod
 from . import physics as physics_mod
+from . import blender_domains as domains_mod
+from . import sculpt as sculpt_mod
 
 KINDS = ("ui_component", "website", "graphic", "character", "scene", "project")
 SHAPES = ("box", "cylinder", "sphere", "extrude", "lathe", "tube",
@@ -306,6 +308,8 @@ def validate(desc: dict) -> list[str]:
                         for ci, cutter in enumerate(subtract):
                             problems.extend(_validate_cutter(
                                 cutter, f"parts[{i}] ({pid!r}) subtract[{ci}]"))
+                problems.extend(sculpt_mod.validate_sculpt(
+                    part, f"parts[{i}] ({pid!r})"))
                 bevel = part.get("bevel_cm")
                 if bevel is not None and (not isinstance(bevel, (int, float)) or bevel < 0):
                     problems.append(f"parts[{i}] ({pid!r}) bevel_cm must be a non-negative number")
@@ -502,6 +506,9 @@ def validate(desc: dict) -> list[str]:
             scale = mesh.get("import_scale")
             if scale is not None and (not isinstance(scale, (int, float)) or scale <= 0):
                 problems.append("mesh.import_scale must be a positive number")
+    # Cameras in full, lighting, and every other Blender domain
+    # (v1.20): one module validates what its leads can build.
+    problems.extend(domains_mod.validate_scene(desc))
     return problems
 
 
@@ -605,6 +612,13 @@ def estimate_triangles(part: dict) -> int:
         base = triangle_count(custom_mesh(pos, size, part) or {})
     else:
         base = 12  # box, and anything the exporter falls back to a cube for
+    if part.get("sculpt"):
+        # Clay needs vertices to move: the build subdivides a
+        # sculpted part, and the budget gate counts that mesh.
+        levels = part.get("sculpt_resolution",
+                          sculpt_mod.DEFAULT_RESOLUTION)
+        if isinstance(levels, int) and not isinstance(levels, bool):
+            base *= 4 ** max(0, min(4, levels))
     material = part.get("material")
     if isinstance(material, dict) and material.get("displacement"):
         from .materials import DISPLACEMENT_TRI_FACTOR
@@ -710,7 +724,16 @@ def summarize(desc: dict) -> str:
     if desc.get("cameras"):
         lines.append("Cameras (his angles, set in the render window):")
         for cam in desc["cameras"]:
-            lines.append(f"  - {cam['name']}: at {cam.get('position_cm')} looking at {cam.get('look_at_cm')}")
+            extra = ", ".join(
+                f"{k}={cam[k]}" for k in
+                ("lens_mm", "focus_distance_cm", "focus_target_cm",
+                 "aperture_fstop", "clip_start_cm", "clip_end_cm",
+                 "shift_x", "shift_y", "turntable_views")
+                if k in cam)
+            lines.append(f"  - {cam['name']}: at {cam.get('position_cm')} "
+                         f"looking at {cam.get('look_at_cm')}"
+                         + (f" ({extra})" if extra else ""))
+    lines.extend(domains_mod.summary_lines(desc))
     if desc.get("constraints"):
         lines.append("Constraints (machine-checked):")
         for con in desc["constraints"]:

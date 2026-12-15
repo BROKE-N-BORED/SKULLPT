@@ -48,7 +48,7 @@ class VersionTests(unittest.TestCase):
     def test_version_is_116(self):
         from skullpt import __version__
 
-        self.assertEqual(__version__, "1.19")
+        self.assertEqual(__version__, "1.20")
         self.assertIn("v1.19", (ROOT / "README.md").read_text())
         self.assertIn("## v1.19", (ROOT / "CHANGELOG.md").read_text())
         self.assertIn("v1.19", (ROOT / "DESIGN.md").read_text())

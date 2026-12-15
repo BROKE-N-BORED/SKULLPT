@@ -20,10 +20,11 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
-from . import checks as checks_mod
 from . import description as desc_mod
+from . import blender_domains as domains_mod
 from . import governor, live_work
 from .critic import CriticNotConfigured, get_critic
 from .expand import expand_parts
@@ -360,11 +361,24 @@ def stage_description(desc: dict, stage: str) -> dict:
         out["style"] = style
     if stage == "presentation":
         _add_display_base(out)
-        out["cameras"] = _presentation_cameras(out)
+        # His own cameras first, with their lens, focus, clip,
+        # shift and turntable settings, then the standard views
+        # that do not collide with a written name. The cameras lead
+        # makes a worker for every view that exists.
+        written = list(out.get("cameras") or [])
+        taken = {c.get("name") for c in
+                 domains_mod.expand_cameras(written)}
+        out["cameras"] = written + [
+            c for c in _presentation_cameras(out)
+            if c["name"] not in taken]
     else:
         # One fixed view from the full description makes the five
         # snapshots comparable instead of reframing every pass.
         out["cameras"] = [full_camera]
+    # Lighting rides through every stage. Other Blender settings
+    # keep only the work this stage has the objects for.
+    domains_mod.filter_stage(
+        out, clay=stage in ("anatomy", "detail", "effects"))
     problems = desc_mod.validate(out)
     if problems:
         raise StatueStageError(
@@ -420,20 +434,59 @@ def _live_tasks(stage_desc: dict, stage: str, attempt_dir: Path) -> list[dict]:
     from . import blender_export
 
     tasks = blender_export.live_work_plan(stage_desc, attempt_dir)
+    renders = [t["id"] for t in tasks if t["kind"] == "render"]
+    before_checks = list(renders)
     if stage == "presentation":
         tasks.append(live_work.task(
-            "physics", "physics", "Check part physics", "skullpt_checks"))
+            "physics", "physics", "Check part physics and mass", "physics",
+            depends_on=["measure", "export-glb", *renders]))
+        before_checks.append("physics")
     tasks.append(live_work.task(
-        "machine-checks", "checks", "Run machine checks",
-        "skullpt_checks"))
+        "machine-checks", "checks", "Run machine checks", "checks",
+        depends_on=before_checks))
+    before_critic = ["machine-checks"]
     if stage == "presentation" and stage_desc.get("game_ready"):
         tasks.append(live_work.task(
-            "game-ready", "checks", "Run the game-ready gate",
-            "skullpt_checks"))
+            "game-ready", "checks", "Run the game-ready gate", "game-ready",
+            depends_on=["machine-checks", "physics"]))
+        before_critic.append("game-ready")
     tasks.append(live_work.task(
-        "critic", "critic", "Ask the critic to check the stage", "critic"))
+        "critic", "critic", "Ask the critic to check the stage", "critic",
+        depends_on=before_critic))
     return tasks
 
+
+def _run_host_worker(kind: str, attempt_dir: Path, desc: dict,
+                     outputs: list[str], cancel=None):
+    """One lightweight worker process with its own swarm folder."""
+    from . import subproc
+
+    folder = attempt_dir / "swarm" / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    request = folder / "request.json"
+    result = folder / "result.json"
+    result.unlink(missing_ok=True)
+    request.write_text(json.dumps({
+        "kind": kind, "description": desc, "out_dir": str(attempt_dir),
+        "outputs": list(outputs)}, indent=2), encoding="utf-8")
+    env = dict(os.environ)
+    root = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"]
+                                if env.get("PYTHONPATH") else "")
+    _rc, log = subproc.run_cancellable(
+        [sys.executable, "-m", "skullpt.swarm_worker",
+         str(request), str(result)],
+        timeout=600, cancel=cancel, env=env)
+    if not result.exists():
+        tail = "\n".join(log.strip().splitlines()[-8:])
+        raise RuntimeError(
+            f"the {kind} worker did not finish. Last lines:\n{tail}")
+    payload = json.loads(result.read_text(encoding="utf-8"))
+    (folder / "manifest.json").write_text(json.dumps({
+        "lane": kind, "role": kind, "mode": kind,
+        "pid": payload.get("pid"), "outputs": ["result.json"],
+    }, indent=2), encoding="utf-8")
+    return payload.get("result")
 
 def build_stage(job, workspace: str | Path, stage: str,
                 cancel=None, progress=None) -> dict:
@@ -567,19 +620,19 @@ def build_stage(job, workspace: str | Path, stage: str,
         outputs = list(outputs)
         physics_report = None
         if stage == "presentation":
-            from . import physics as physics_mod
             from .blender_export import _slug
 
             recorder.emit("task_started", task_id="physics")
-            physics_report = physics_mod.run_physics_stage(
-                stage_desc, attempt_dir)
+            physics_report = _run_host_worker(
+                "physics", attempt_dir, stage_desc, outputs, cancel=cancel)
             if physics_report is not None:
                 name = f"{_slug(stage_desc['name'])}.physics.json"
                 if name not in outputs:
                     outputs.append(name)
             recorder.emit("task_completed", task_id="physics")
         recorder.emit("task_started", task_id="machine-checks")
-        checks = checks_mod.run_machine_checks(stage_desc, attempt_dir, outputs)
+        checks = _run_host_worker(
+            "checks", attempt_dir, stage_desc, outputs, cancel=cancel)
         snapshot_name = ("render-front.png" if stage == "presentation"
                          else "render-stage-view.png")
         required = list(PRESENTATION_RENDERS) if stage == "presentation" else [snapshot_name]
@@ -602,10 +655,10 @@ def build_stage(job, workspace: str | Path, stage: str,
                     else "Machine checks need attention."))
         gate = None
         if stage == "presentation" and stage_desc.get("game_ready"):
-            from . import gameready
-
             recorder.emit("task_started", task_id="game-ready")
-            gate = gameready.run_gate(stage_desc, attempt_dir, outputs)
+            gate = _run_host_worker(
+                "game-ready", attempt_dir, stage_desc, outputs,
+                cancel=cancel)
             recorder.emit(
                 "task_completed" if gate.get("ok") else "task_failed",
                 task_id="game-ready",

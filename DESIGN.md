@@ -110,10 +110,15 @@ icon, the amber crack in it. Amber is the ONLY chromatic accent,
 used as scarcely as Cursor uses orange: primary actions, the
 approved state, the selected card's border, the selection outline in
 the viewport. The one functional exception is live statue work:
-small lane colours identify the real Blender geometry, Blender render,
-checks, critic, and Library tasks in the viewport and Activity list.
-They are measurements, not decoration, and disappear when no task is
-active. Everything else is bone, body, and muted tones on canvas. No drop shadows anywhere; hairlines and surface contrast
+small lane colours identify the real workers under one main
+coordinator and one coordinator per setting that has work (form,
+detail, effects, sculpting, edges, color, materials, textures,
+cuts, lighting, cameras, and the rest). Duplicates in different
+places keep their role colour family with their own shade. Workers
+run together within the PC's measured RAM, so many arrows can show
+together; name pills can be hidden while arrows stay, and queued
+workers show in Activity only. The colours are measurements, not
+decoration, and disappear when no task is active. Everything else is bone, body, and muted tones on canvas. No drop shadows anywhere; hairlines and surface contrast
 carry elevation.
 
 The bar: a child could pick it up and use it (toy test, U34); it

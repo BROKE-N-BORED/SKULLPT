@@ -687,6 +687,7 @@ if QT_AVAILABLE:
             # come only from active event-record tasks.
             self._visible_parts: set[str] | None = None
             self._live_markers: list[dict] = []
+            self._live_labels_visible = True
             self._press_pos: QtCore.QPoint | None = None
             self._last_pick_pos: QtCore.QPoint | None = None
             # Orbit camera: target + distance + azimuth/elevation (degrees).
@@ -722,6 +723,15 @@ if QT_AVAILABLE:
         @property
         def live_markers(self) -> list[dict]:
             return [dict(row) for row in self._live_markers]
+
+        @property
+        def live_labels_visible(self) -> bool:
+            return self._live_labels_visible
+
+        def set_live_labels_visible(self, visible: bool) -> None:
+            """Show or hide the name pills; arrows stay either way."""
+            self._live_labels_visible = bool(visible)
+            self._marker_overlay.update()
 
         def set_live_work(self, visible_part_ids, markers) -> None:
             """Show completed parts and active real task markers.
@@ -1045,6 +1055,8 @@ if QT_AVAILABLE:
                     point + QtCore.QPointF(-2, 22),
                 ])
                 painter.drawPolygon(cursor)
+                if not self._live_labels_visible:
+                    continue
                 subject = marker.get("part_id") or marker.get("label") or "work"
                 text = f"{marker.get('worker') or 'Worker'}: {subject}"
                 if marker.get("phase"):

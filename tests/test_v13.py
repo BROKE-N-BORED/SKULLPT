@@ -593,7 +593,8 @@ class NoTerminalAuditTests(unittest.TestCase):
 
     def test_changelog_v13_section(self):
         changelog = (ROOT / "CHANGELOG.md").read_text()
-        v13, _, _ = changelog.partition("## v1.2")
+        # Exact heading: "## v1.2" alone would match "## v1.20" first.
+        v13, _, _ = changelog.partition("## v1.2 —")
         self.assertIn("## v1.3", v13)
         for bad in self.FORBIDDEN:
             self.assertNotIn(bad, v13,

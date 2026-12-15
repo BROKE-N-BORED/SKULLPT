@@ -171,7 +171,11 @@ class EventRecordTests(_Case):
         script = (
             "import json,time;"
             f"print('SKULLPT_EVENT '+json.dumps({row!r}),flush=True);"
-            "time.sleep(0.4);print('done',flush=True)")
+            # Long sleep + generous first-line bound: interpreter
+            # startup on a loaded shared VM alone can pass 0.25s
+            # (0.283s seen 2026-12-15), and startup is not the
+            # product. Buffering until exit still fails both bounds.
+            "time.sleep(1.2);print('done',flush=True)")
         received = []
         started = time.monotonic()
         rc, _out = subproc.run_cancellable(
@@ -180,7 +184,7 @@ class EventRecordTests(_Case):
         finished = time.monotonic()
         self.assertEqual(rc, 0)
         self.assertIsNotNone(live_work.parse_stream_line(received[0][1]))
-        self.assertLess(received[0][0] - started, 0.25)
+        self.assertLess(received[0][0] - started, 0.8)
         self.assertGreater(finished - received[0][0], 0.25)
 
         seen = []

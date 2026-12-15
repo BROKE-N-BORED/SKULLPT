@@ -1,4 +1,4 @@
-# SKULLPT - v1.19
+# SKULLPT - v1.20
 
 A standalone design & asset workshop. Plain language in, real files out:
 detailed UI components, websites, graphics, characters, and small 3D scenes,
@@ -628,18 +628,65 @@ optional `sides`, `lean_cm`, and `twist_deg`; `swirl` is a tapered
 spiral mass with optional `turns`, `radius_cm`, and `clockwise`.
 Blender, the viewport, and the budget estimate use the same generated
 mesh. Imported and cloud meshes cannot be split into part stages yet.
-This is local unreleased work; the version remains 1.19.
 
 While a stage builds, **Live work** shows the native viewport and the
-real backend activity. Parts appear only after Blender confirms each
-part task. Coloured cursors mark only active spatial tasks at their
-real locations; checks and the critic stay in Activity because they
-have no honest place in the model. Blender geometry and rendering are
-sequential, so SKULLPT does not invent simultaneous workers. You can
+real backend activity. One main coordinator runs the job. Each
+setting that has work has its own coordinator, and it makes only the
+workers this model needs, in the places they are needed: form,
+detail, effects, presentation, sculpting, bevel and edges,
+modifiers, cuts, UVs, color, materials, textures, shader and
+geometry node wiring, lighting, cameras, animation, rigging,
+constraints, drivers, shape keys, physics, particles, compositing,
+color management, collision, assembly, measure, LOD, model export,
+one render worker per camera, checks, critic, and Library. Every
+Blender domain SKULLPT can drive has a lead; a lead with no work in
+a job makes no worker and stays one quiet line in Activity. A small job gets a small swarm and a
+big detailed job gets a bigger one, with no fixed counts. Workers
+run together only while their memory reservations fit the RAM
+measured on this PC; the rest wait. Coloured arrows mark real active
+workers at their real places, and **Hide worker labels** turns the
+name pills off while the arrows stay. Activity shows the main
+coordinator, the setting coordinators, and their workers. You can
 orbit, pan, and zoom during the build. **Final render** remains the
-saved judgement snapshot. Each attempt keeps `live-events.jsonl`, so
-reopening shows the last truthful state instead of replaying an
-animation.
+saved judgement snapshot, and each attempt keeps
+`live-events.jsonl`, so reopening shows the last truthful state.
+
+A part can be real clay. `sculpt` is a list of brush strokes in scene
+centimetres, and `sculpt_resolution` (0 to 4, usually 2 or 3) says
+how much mesh there is to move:
+
+```json
+{"id": "body", "type": "block", "shape": "sphere",
+ "position_cm": [-30, -25, 0], "size_cm": [60, 50, 95],
+ "sculpt_resolution": 2,
+ "sculpt": [
+  {"tool": "pull", "at_cm": [20, 0, 60], "radius_cm": 18, "strength_cm": 6},
+  {"tool": "push", "at_cm": [-20, 0, 40], "radius_cm": 15, "strength_cm": 4},
+  {"tool": "carve", "at_cm": [0, -20, 30], "radius_cm": 14, "strength_cm": 5},
+  {"tool": "crease", "from_cm": [-15, -18, 70], "to_cm": [15, -18, 70],
+   "radius_cm": 6, "strength_cm": 3},
+  {"tool": "smooth", "at_cm": [0, 0, 80], "radius_cm": 25, "amount": 0.6},
+  {"tool": "detail", "at_cm": [0, -15, 50], "radius_cm": 30,
+   "strength_cm": 1.2, "scale_cm": 6}]}
+```
+
+Pull moves the surface out, push moves it in, carve cuts a broader
+bowl, crease presses a line, smooth relaxes vertices toward their
+neighbours, and detail adds deterministic surface displacement.
+Sculpt workers take different tools and places at the same time,
+write only their own vertex deltas, and one merge worker applies
+them in description order. No sculpt settings means no sculpting is
+invented. There is no brush window yet.
+
+Cameras carry `lens_mm`, focus, clip, shift, and `turntable_views`.
+A `lighting` block carries exposure, world, fog, and named key,
+fill, rim, and practical lights; lamp parts take their own `light`
+settings. A `blender` block carries animation, rigging, shader and
+geometry node wiring, constraints, drivers, UVs, modifiers, shape
+keys, particles, rigid bodies, compositing, and color management.
+One real worker per light, camera, bone, channel, or node chain,
+applied deterministically, and the same result sequentially. The
+full plain schema and honest limits are in `skullpt/blender_domains.py`.
 
 ## v1.19 - car-body shapes (C1-C5)
 

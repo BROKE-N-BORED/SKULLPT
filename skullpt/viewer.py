@@ -102,11 +102,13 @@ def scene_data(desc: dict) -> dict:
     cameras = []
     for cam in desc.get("cameras", []) or []:
         if isinstance(cam, dict) and "name" in cam:
-            cameras.append({
+            entry = dict(cam)
+            entry.update({
                 "name": str(cam["name"]),
                 "position_cm": [float(v) for v in cam.get("position_cm", [0, 0, 0])],
                 "look_at_cm": [float(v) for v in cam.get("look_at_cm", [0, 0, 0])],
             })
+            cameras.append(entry)
     return {
         "name": desc.get("name", "Untitled"),
         "kind": desc.get("kind", ""),
@@ -136,6 +138,18 @@ def upsert_camera(desc: dict, camera: dict) -> dict:
         "position_cm": _vec3(camera.get("position_cm"), "position_cm"),
         "look_at_cm": _vec3(camera.get("look_at_cm"), "look_at_cm"),
     }
+    # A camera saved from the window keeps the lens, focus, clip,
+    # shift and turntable settings it already carried; moving an
+    # angle never silently throws its settings away.
+    for key in ("lens_mm", "clip_start_cm", "clip_end_cm", "shift_x",
+                "shift_y", "focus_distance_cm", "focus_target_cm",
+                "aperture_fstop", "turntable_views"):
+        if key in camera:
+            entry[key] = camera[key]
+    for cam in desc.get("cameras", []) or []:
+        if isinstance(cam, dict) and cam.get("name") == entry["name"]:
+            for key, value in cam.items():
+                entry.setdefault(key, value)
     cameras = desc.setdefault("cameras", [])
     for i, cam in enumerate(cameras):
         if isinstance(cam, dict) and cam.get("name") == entry["name"]:

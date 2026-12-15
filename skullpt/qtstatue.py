@@ -162,6 +162,10 @@ class StatueStagesWindow(_GeometryWindow):
         self._viewport.setObjectName("statueLiveViewport")
         self._viewport.setMinimumSize(480, 310)
         live_layout.addWidget(self._viewport, 1)
+        self._labels_btn = QtWidgets.QPushButton("Hide worker labels")
+        self._labels_btn.setObjectName("statueWorkerLabels")
+        self._labels_btn.clicked.connect(self._toggle_worker_labels)
+        live_layout.addWidget(self._labels_btn)
         self._live_note = QtWidgets.QLabel(
             "Live preview from real backend events. Drag to orbit, "
             "right drag to pan, scroll to zoom. The final render is "
@@ -214,6 +218,7 @@ class StatueStagesWindow(_GeometryWindow):
         self._activity.setSelectionMode(
             QtWidgets.QAbstractItemView.NoSelection)
         self._activity.setFocusPolicy(QtCore.Qt.NoFocus)
+        self._activity.setWordWrap(True)
         info_box.addWidget(self._activity)
         info_box.addStretch(1)
         self._primary_btn = QtWidgets.QPushButton("Choose a job")
@@ -227,6 +232,12 @@ class StatueStagesWindow(_GeometryWindow):
         layout.addLayout(body, 1)
         self._primary_kind = "none"
         return page
+
+    def _toggle_worker_labels(self) -> None:
+        visible = not self._viewport.live_labels_visible
+        self._viewport.set_live_labels_visible(visible)
+        self._labels_btn.setText(
+            "Hide worker labels" if visible else "Show worker labels")
 
     def _parts_tab(self):
         page = QtWidgets.QWidget()
@@ -609,24 +620,71 @@ class StatueStagesWindow(_GeometryWindow):
         terminal = state.get("stage_status") in (
             "completed", "failed", "cancelled")
         active_item = None
-        for task in state.get("tasks", []):
-            status = task["status"]
-            word = ("Stopped" if terminal and status == "active"
-                    else labels.get(status, status))
-            text = (f"● {word}  {live_work.lane_label(task['lane'])}: "
-                    f"{task['label']}")
-            if status == "active" and task.get("phase"):
-                text += f" ({task['phase']})"
-            item = QtWidgets.QListWidgetItem(text)
-            item.setToolTip(task.get("detail") or text)
-            if status == "active" and not terminal:
+        # One main coordinator, then each setting that has work,
+        # then its workers. Nothing else to learn or control.
+        settings = state.get("settings") or []
+        if settings:
+            counts = state.get("counts", {})
+            main = QtWidgets.QListWidgetItem(
+                f"Main coordinator  {counts.get('done', 0)} done, "
+                f"{counts.get('active', 0)} working, "
+                f"{counts.get('queued', 0)} queued")
+            font = main.font(); font.setBold(True); main.setFont(font)
+            self._activity.addItem(main)
+        for setting in settings:
+            counts = setting.get("counts", {})
+            header = QtWidgets.QListWidgetItem(
+                f"  {setting['label']} coordinator  "
+                f"{len(setting['workers'])} worker"
+                f"{'s' if len(setting['workers']) != 1 else ''}, "
+                f"{counts.get('done', 0)} done, "
+                f"{counts.get('active', 0)} working")
+            header.setForeground(QtGui.QBrush(
+                QtGui.QColor(setting["color"])))
+            font = header.font(); font.setBold(True); header.setFont(font)
+            self._activity.addItem(header)
+            for worker in setting["workers"]:
+                lane = worker["lane"]
+                item = QtWidgets.QListWidgetItem(f"    {worker['label']}")
                 item.setForeground(QtGui.QBrush(
-                    QtGui.QColor(live_work.lane_color(task["lane"]))))
+                    QtGui.QColor(worker["color"])))
                 font = item.font(); font.setBold(True); item.setFont(font)
-                active_item = active_item or item
-            elif status in ("failed", "cancelled"):
-                item.setForeground(QtGui.QBrush(QtGui.QColor("#ff8a7a")))
-            self._activity.addItem(item)
+                self._activity.addItem(item)
+                for task in worker["tasks"]:
+                    status = task["status"]
+                    word = ("Stopped" if terminal and status == "active"
+                            else labels.get(status, status))
+                    text = f"      ● {word}  {task['label']}"
+                    if status == "active" and task.get("phase"):
+                        text += f" ({task['phase']})"
+                    item = QtWidgets.QListWidgetItem(text)
+                    item.setToolTip(task.get("detail") or text)
+                    if status == "active" and not terminal:
+                        item.setForeground(QtGui.QBrush(
+                            QtGui.QColor(live_work.lane_color(lane))))
+                        font = item.font(); font.setBold(True)
+                        item.setFont(font)
+                        active_item = active_item or item
+                    elif status in ("failed", "cancelled"):
+                        item.setForeground(QtGui.QBrush(
+                            QtGui.QColor("#ff8a7a")))
+                    self._activity.addItem(item)
+        if settings:
+            # Every Blender domain has a lead. Only the ones with
+            # work are loud above; the rest are one quiet line, so
+            # nothing here claims a worker that does not exist.
+            from . import blender_domains
+            working = {row["coordinator"] for row in settings}
+            idle = [row["label"] for row in
+                    blender_domains.COORDINATORS
+                    if row["key"] not in working]
+            if idle:
+                item = QtWidgets.QListWidgetItem(
+                    "  Leads with no work in this job: "
+                    + ", ".join(idle))
+                item.setForeground(QtGui.QBrush(
+                    QtGui.QColor("#8a8f98")))
+                self._activity.addItem(item)
         active_ids = tuple(row["id"] for row in state.get("active", []))
         if active_item is not None and active_ids != self._live_active_ids:
             self._activity.scrollToItem(
@@ -641,15 +699,22 @@ class StatueStagesWindow(_GeometryWindow):
         text = (f"{counts['done']} done, {counts['active']} working, "
                 f"{counts['queued']} queued, {counts['failed']} failed.")
         active = state.get("active") or []
-        if active:
-            task = active[0]
-            started = task.get("started_time")
-            elapsed = (max(0.0, time.time() - float(started))
-                       if started else 0.0)
-            text += (f"\n{live_work.lane_label(task['lane'])} is on "
-                     f"{task['label']} ({elapsed:.1f} s).")
-            if len(active) > 1:
-                text += f" {len(active)} real tasks overlap."
+        if len(active) > 2:
+            # The important number stays up front and the window
+            # still fits: every worker is named in Activity below,
+            # so the summary does not repeat nine long lines.
+            text += (f"\n{len(active)} tasks at work now. "
+                     "Every worker is named below.")
+        elif active:
+            lines = []
+            for task in active:
+                started = task.get("started_time")
+                elapsed = (max(0.0, time.time() - float(started))
+                           if started else 0.0)
+                lines.append(
+                    f"{live_work.lane_label(task['lane'])}: "
+                    f"{task['label']} ({elapsed:.1f} s)")
+            text += "\n" + "; ".join(lines) + "."
         elif state.get("stage_status") == "running":
             text += "\nWaiting for the next backend task."
         elif state.get("stage_detail"):

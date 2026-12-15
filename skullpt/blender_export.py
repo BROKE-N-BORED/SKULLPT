@@ -31,16 +31,22 @@ the mesh, the build uses the mesh itself.
 """
 from __future__ import annotations
 
+import copy
+import json
 import math
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
+from . import blender_domains as domains_mod
 from . import live_work
 from . import materials as materials_mod
+from . import sculpt as sculpt_mod
 
 from .expand import expand_parts
 from .statue_geometry import custom_mesh
@@ -335,6 +341,9 @@ def build_payload(desc: dict, out_dir: Path, slug: str) -> dict:
             "taper": src.get("taper"),
             "flip_x": bool(src.get("flip_x")),
             "subtract": src.get("subtract"),
+            "sculpt": copy.deepcopy(src.get("sculpt") or []),
+            "sculpt_resolution": src.get(
+                "sculpt_resolution", sculpt_mod.DEFAULT_RESOLUTION),
             # Shards and swirls are generated once in
             # statue_geometry.py. Blender, the viewport, and the
             # budget estimate all use that exact mesh.
@@ -344,9 +353,12 @@ def build_payload(desc: dict, out_dir: Path, slug: str) -> dict:
             "glass": src.get("material") == "glass",
             "stage": src.get("stage", "anatomy"),
             "glow": box["type"] in ("lamp", "light", "lantern"),
+            "light": copy.deepcopy(src.get("light")),
             "material_spec": _part_material_spec(src, box["size"], tier),
         })
-    cameras = [dict(c) for c in data["cameras"]]
+    for _built in parts:
+        _built["bevel_work"] = _bevel_work(_built)
+    cameras = domains_mod.expand_cameras(data["cameras"])
     b = data["bounds"]
     span = b["span"] / 100.0
     center = [v / 100.0 for v in b["center"]]
@@ -355,8 +367,14 @@ def build_payload(desc: dict, out_dir: Path, slug: str) -> dict:
                     "look_at_cm": list(b["center"])})
     for cam in cameras:  # one slug rule, shared by script + exporter
         cam["file"] = "render-" + _slug(str(cam["name"])) + ".png"
+    mesh = _resolve_mesh_file(desc, out_dir)
+    built_parts = [x for x in parts
+                   if not (mesh and x.get("type") == "imported")]
+    lights = domains_mod.resolved_lights(desc, built_parts)
     payload = {
-        "parts": parts, "cameras": cameras,
+        "parts": parts, "cameras": cameras, "lights": lights,
+        "scene_work": domains_mod.scene_work(
+            desc, built_parts, cameras, lights),
         "surface": surface,
         "out": str(out_dir), "slug": slug,
         "game_ready": bool(desc.get("game_ready")),
@@ -365,7 +383,6 @@ def build_payload(desc: dict, out_dir: Path, slug: str) -> dict:
     # The real mesh behind this job, if it has one (T21/T30): the build
     # imports the mesh itself and skips its stand-in boxes. A missing
     # mesh file fails here, loudly, before Blender starts.
-    mesh = _resolve_mesh_file(desc, out_dir)
     payload["mesh_file"] = str(mesh[0]) if mesh else None
     payload["mesh_format"] = mesh[1] if mesh else None
     payload["mesh_scale"] = mesh[2] if mesh else 1.0
@@ -373,79 +390,626 @@ def build_payload(desc: dict, out_dir: Path, slug: str) -> dict:
     return payload
 
 
+def _part_role(part: dict) -> str:
+    if part.get("type") == "display_base":
+        return "presentation"
+    if part.get("stage") in ("detail", "effects"):
+        return str(part["stage"])
+    return "form"
+
+
+# One spatial cluster holds at most this many parts. Three is a work
+# size, not a worker cap: more parts make more duplicate workers in
+# more places, with no ceiling on how many workers a stage plans.
+# How many of them run at the same moment is the RAM gate's job.
+SWARM_CLUSTER_PARTS = 3
+# Measured on the verification machine (2026-12-15): a headless
+# Blender worker sat at 243 MB RSS, of which 99 MB was anonymous and
+# the rest file pages shared with every other Blender process or
+# reclaimable. Reserving the full RSS per duplicate would charge
+# the shared binary once per worker; 200 MB covers the private
+# memory plus a small scene with room to spare. Whole-scene workers
+# (assembly, measure, LOD, model export) reserve more, and renders
+# more again, because Cycles holds the scene plus its tiles.
+SWARM_WORKER_RAM_MB = 200
+SWARM_SCENE_RAM_MB = 320
+SWARM_RENDER_RAM_MB = 600
+SWARM_RAM_RESERVE_MB = 512
+
+# Which real setting or job domain each worker role owns. Settings
+# with no backend work in a stage (style accent and text colours,
+# tags, summary, keys, workspace and engine tabs, a sharp
+# bevel_cm of 0, repeat and mirror once expansion has placed the
+# copies) get no worker and no arrow.
+SWARM_SETTING_MAP = {
+    "shape, size, position, profile, path, taper, shard and swirl "
+    "settings": "form, detail, effects or presentation, by part stage",
+    "sculpt pull, push, carve, crease, smooth, detail and "
+    "sculpt_resolution": "sculpt, one worker per tool and place, "
+    "then one deterministic merge per cluster",
+    "bevel_cm and default box softening": "bevel",
+    "colour, metallic, roughness, glass and glow emission": "color",
+    "object material family, layout, wear, bump, displacement "
+    "and material tier": "materials",
+    "procedural texture": "textures",
+    "subtract cutters": "cuts",
+    "sun, key, fill, rim, practical and lamp lights, world, fog "
+    "and exposure": "lighting, one worker per light plus "
+    "environment when written",
+    "cameras, lens, focus, clip, shift and turntable views":
+        "camera, one worker per camera or view",
+    "animation timeline and keyframed channels":
+        "animation, one worker per channel",
+    "rigging armature bones and weights": "rigging, one per bone",
+    "shader node wiring": "wiring, one per chain",
+    "geometry node groups": "geometry-nodes, one per group",
+    "Blender constraints": "constraints, one per constraint",
+    "drivers": "drivers, one per driver",
+    "UV unwrap": "uvs, one per part",
+    "subdivision, mirror, array, solidify and wireframe modifiers":
+        "modifiers, one per modifier",
+    "shape keys": "shape-keys, one per key",
+    "particles": "particles, one per system",
+    "rigid bodies": "physics, one per body",
+    "compositing glare and denoise": "compositing, one per effect",
+    "view transform, look and gamma": "color-management",
+    "imported mesh file": "mesh",
+    "game_ready collision boxes": "collision",
+    "style surface and merging the worker scenes": "assembly",
+    "mesh measurement and stats": "measure",
+    "game_ready LOD exports": "lod1 and lod2",
+    "model GLB": "model-export",
+    "render engine, resolution, samples and denoise":
+        "render, one worker per camera",
+    "part physics and mass": "physics",
+    "constraints, budget and output checks": "checks",
+    "game_ready gate": "game-ready",
+    "rubric and critic reference": "critic",
+    "Library filing": "library",
+}
+
+
+def _part_center(part: dict) -> list[float]:
+    return [part["min"][i] + part["size"][i] / 2 for i in range(3)]
+
+
+def _spatial_clusters(parts: list[dict]) -> list[list[dict]]:
+    """Split parts into nearby clusters by repeated median cuts.
+
+    The widest axis of the part centres is cut at its median until
+    every cluster is a small local group, so duplicate workers take
+    different spaces of the model instead of arbitrary slices of a
+    list. Part order inside a cluster stays the description order.
+    """
+    order = {id(part): index for index, part in enumerate(parts)}
+
+    def split(group):
+        if len(group) <= SWARM_CLUSTER_PARTS:
+            return [group]
+        centers = [_part_center(part) for part in group]
+        spreads = [max(c[i] for c in centers) - min(c[i] for c in centers)
+                   for i in range(3)]
+        axis = spreads.index(max(spreads))
+        ranked = sorted(group, key=lambda p: (_part_center(p)[axis],
+                                              str(p["id"])))
+        half = len(ranked) // 2
+        return split(ranked[:half]) + split(ranked[half:])
+
+    if not parts:
+        return []
+    return [sorted(cluster, key=lambda p: order[id(p)])
+            for cluster in split(list(parts))]
+
+
+def _cluster_by(items, center_of, most=SWARM_CLUSTER_PARTS):
+    """Nearby items by repeated median cuts, order preserved."""
+    order = {id(item): i for i, item in enumerate(items)}
+
+    def split(group):
+        if len(group) <= most:
+            return [group]
+        centers = [center_of(item) for item in group]
+        spreads = [max(c[i] for c in centers) - min(c[i] for c in centers)
+                   for i in range(3)]
+        axis = spreads.index(max(spreads))
+        ranked = sorted(group, key=lambda x: (center_of(x)[axis],
+                                              order[id(x)]))
+        half = len(ranked) // 2
+        return split(ranked[:half]) + split(ranked[half:])
+
+    if not items:
+        return []
+    return [sorted(c, key=lambda x: order[id(x)])
+            for c in split(list(items))]
+
+
+def _region_name(cluster: list[dict], everything: list[dict]) -> str:
+    """Plain place words for a cluster: left, back, high, centre."""
+    centers = [_part_center(part) for part in everything] or [[0, 0, 0]]
+    mine = [_part_center(part) for part in cluster]
+    words = (("left", "right"), ("front", "back"), ("low", "high"))
+    offsets = []
+    for axis in range(3):
+        lo = min(c[axis] for c in centers)
+        hi = max(c[axis] for c in centers)
+        if hi <= lo:
+            continue
+        middle = (lo + hi) / 2
+        at = sum(c[axis] for c in mine) / len(mine)
+        offsets.append((abs(at - middle) / ((hi - lo) / 2),
+                        words[axis][0] if at < middle else words[axis][1]))
+    named = [word for strength, word in
+             sorted(offsets, reverse=True) if strength >= 0.25][:2]
+    return "-".join(named) if named else "center"
+
+
+def _bevel_work(part: dict) -> bool:
+    """True when Blender really adds a bevel modifier to this part.
+
+    An explicit positive bevel_cm always does. With no bevel_cm,
+    only the plain-box fallback is softened, and only when it is not
+    a floor and not too thin. A sharp bevel_cm of 0 is no work.
+    """
+    bevel = part.get("bevel")
+    if bevel is not None:
+        return float(bevel) > 0
+    shape = part.get("shape", "box")
+    shaped = ((shape in ("extrude", "profile", "lathe")
+               and part.get("profile"))
+              or shape in ("wedge", "cylinder", "sphere")
+              or (shape == "tube" and part.get("path"))
+              or (shape in ("shard", "swirl") and part.get("custom_mesh")))
+    return (not shaped and part.get("type") not in ("floor", "ground")
+            and min(part["size"]) > 3.0)
+
+
+def swarm_groups(payload: dict) -> list[dict]:
+    """The worker graph: one real process per setting domain.
+
+    Geometry is split by part stage and then into spatial clusters,
+    so form, detail, and effects each get as many duplicate workers
+    as their parts need, each in its own place. Every cluster then
+    keeps Blender's exact order as a chain of focused workers:
+    shape, clay sculpting, bevel and edges, color, material
+    recipes, procedural
+    textures, boolean cuts. A domain worker exists only when its
+    cluster has that work, loads the previous worker's scene, and
+    saves its own, so no two processes ever write one file and the
+    result matches a sequential build. Lighting, one worker per
+    camera, an imported mesh, and collision boxes need no cluster,
+    so they run beside the chains. Assembly merges the finished
+    scenes; measure, each LOD, and the model export then read that
+    one scene in parallel.
+    """
+    groups: list[dict] = []
+
+    def add(lane, role, mode, parts=(), cameras=(), depends=(),
+            inputs=(), cluster=None, ram=SWARM_WORKER_RAM_MB, sun=False,
+            strokes=(), delta_lanes=(), lights=(), work=(),
+            setting_lanes=()):
+        groups.append({
+            "lane": lane, "role": role, "mode": mode,
+            "parts": list(parts), "cameras": list(cameras),
+            "depends_on": list(depends), "input_lanes": list(inputs),
+            "cluster": cluster, "ram_mb": int(ram), "sun": bool(sun),
+            "coordinator": live_work.coordinator_for_lane(lane),
+            "sculpt_strokes": list(strokes),
+            "sculpt_delta_lanes": list(delta_lanes),
+            "lights": list(lights), "scene_work": list(work),
+            "setting_lanes": list(setting_lanes),
+        })
+        return lane
+
+    def unique(lane, seen):
+        number, base = 2, lane
+        while lane in seen:
+            lane = f"{base}-{number}"
+            number += 1
+        seen.add(lane)
+        return lane
+
+    everything = list(payload["parts"])
+    built = [part for part in everything
+             if not (payload.get("mesh_file")
+                     and part.get("type") == "imported")]
+    final_lanes: list[str] = []
+    for role in ("form", "detail", "effects", "presentation"):
+        role_parts = [p for p in built if _part_role(p) == role]
+        clusters = _spatial_clusters(role_parts)
+        for index, cluster in enumerate(clusters, start=1):
+            lane = (role if len(clusters) == 1 else
+                    f"{role}-{_region_name(cluster, role_parts)}-{index}")
+            add(lane, role, "geometry", cluster, cluster=lane)
+            previous = lane
+            strokes = [{"part_id": part["id"], "index": i, "stroke": op}
+                       for part in cluster
+                       for i, op in enumerate(part.get("sculpt") or [])]
+            if strokes:
+                # The sculpting coordinator's duplicates: one worker
+                # per tool and place, all reading the same clay and
+                # writing only their own vertex deltas. One merge
+                # worker then applies every delta in plan order, so
+                # two workers never write one mesh.
+                sculpt_lanes = []
+                for tool in sculpt_mod.TOOLS:
+                    mine = [x for x in strokes
+                            if x["stroke"].get("tool") == tool]
+                    places = _cluster_by(
+                        mine,
+                        lambda x: sculpt_mod.stroke_center_cm(x["stroke"]))
+                    for n, place in enumerate(places, start=1):
+                        sculpt_lane = f"sculpt-{tool}-{lane}"
+                        if len(places) > 1:
+                            sculpt_lane += f"-{n}"
+                        touched = [p for p in cluster if p["id"] in
+                                   {x["part_id"] for x in place}]
+                        sculpt_lanes.append(add(
+                            sculpt_lane, "sculpt", "sculpt", touched,
+                            depends=[lane], inputs=[lane], cluster=lane,
+                            strokes=place))
+                sculpted = [p for p in cluster if p.get("sculpt")]
+                previous = add(
+                    f"sculpt-merge-{lane}", "sculpt", "sculpt_merge",
+                    sculpted, depends=sculpt_lanes, inputs=[lane],
+                    cluster=lane, delta_lanes=sculpt_lanes)
+            domains = (
+                ("bevel", [p for p in cluster if _bevel_work(p)]),
+                ("color", list(cluster)),
+                ("materials", [p for p in cluster
+                               if p.get("material_spec")]),
+                ("textures", [p for p in cluster if p.get("texture")]),
+                ("cuts", [p for p in cluster if p.get("subtract")]),
+            )
+            for mode, touched in domains:
+                if not touched:
+                    continue
+                previous = add(f"{mode}-{lane}", mode, mode, touched,
+                               depends=[previous], inputs=[previous],
+                               cluster=lane)
+            final_lanes.append(previous)
+
+    if payload.get("mesh_file"):
+        final_lanes.append(add("mesh", "mesh", "mesh"))
+
+    seen = {group["lane"] for group in groups}
+    # The lighting lead makes one real worker per light: the sun,
+    # each key, fill, rim or practical, and each lamp in its own
+    # place. Duplicate practicals are duplicate workers.
+    for light in payload.get("lights") or []:
+        role = _slug(str(light.get("role", "light")))
+        lane = unique(
+            f"lighting-{role}-{_slug(str(light['name']))}", seen)
+        source = [x for x in built
+                  if x["id"] == light.get("source_part")]
+        final_lanes.append(add(
+            lane, "lighting", "lighting", source, lights=[light],
+            sun=light.get("name") == "Sun"))
+    for cam in payload.get("cameras") or []:
+        lane = unique(f"camera-{_slug(str(cam['name']))}", seen)
+        final_lanes.append(add(lane, "camera", "camera", cameras=[cam]))
+
+    if payload.get("game_ready") and everything:
+        add("collision", "collision", "collision", everything)
+    add("assembly", "assembly", "assembly", depends=final_lanes,
+        inputs=final_lanes, ram=SWARM_SCENE_RAM_MB)
+    # Domains that need the built objects (bones, keyframes, node
+    # chains, drivers, fog, compositing): each lead makes one worker
+    # per bone, channel, chain or system. Each loads the assembled
+    # scene, applies only its slice in Blender, and writes the
+    # measured record; one apply worker then applies every record
+    # in plan order, because world and scene settings cannot be
+    # appended like objects.
+    final = "assembly"
+    work_lanes = []
+    by_id = {x["id"]: x for x in everything}
+    for item in payload.get("scene_work") or []:
+        domain = item["domain"]
+        lane = unique(
+            f"{domain}-{_slug(item['label'])}-{item['index'] + 1}",
+            seen)
+        part = by_id.get(item.get("part_id"))
+        work_lanes.append(add(
+            lane, domain, "scene_work", [part] if part else [],
+            depends=["assembly"], inputs=["assembly"], work=[item],
+            ram=SWARM_SCENE_RAM_MB))
+    if work_lanes:
+        final = add("assembly-scene-settings", "assembly",
+                    "scene_apply", depends=work_lanes,
+                    inputs=["assembly"], setting_lanes=work_lanes,
+                    ram=SWARM_SCENE_RAM_MB)
+    add("measure", "measure", "measure", depends=[final],
+        inputs=[final], ram=SWARM_SCENE_RAM_MB)
+    if payload.get("game_ready"):
+        for lane in ("lod1", "lod2"):
+            add(lane, lane, lane, depends=[final],
+                inputs=[final], ram=SWARM_SCENE_RAM_MB)
+    add("model-export", "model-export", "export", depends=[final],
+        inputs=[final], ram=SWARM_SCENE_RAM_MB)
+    return groups
+
+
+def swarm_ram_budget_mb(available_mb=None) -> int:
+    """RAM the swarm may reserve, from the machine as it is now.
+
+    The governor has already refused the job under its free-RAM
+    floor before this runs. Of what is available, 512 MB stays with
+    SKULLPT and the desktop and the rest is the budget workers
+    reserve against; a worker that does not fit waits in the queue
+    instead of swapping the PC. Where RAM cannot be read, two plain
+    workers fit and no more is assumed.
+    """
+    from . import governor
+    if available_mb is None:
+        available_mb = governor.free_ram_mb()
+    if available_mb is None:
+        return 2 * SWARM_WORKER_RAM_MB
+    return max(SWARM_WORKER_RAM_MB,
+               int(available_mb) - SWARM_RAM_RESERVE_MB)
+
+
+def swarm_worker_cap(available_mb=None, cores=None) -> int:
+    """Plain build workers that fit the RAM budget at once.
+
+    There is no worker ceiling and no core cap: Blender startup is
+    much of a small worker's life and overlaps well, and the old
+    three-worker ceiling was the arbitrary limit Joshua corrected.
+    ``cores`` is accepted for old callers and deliberately unused;
+    measured RAM, reserved per worker with backpressure, is the
+    only gate. Whole-scene and render workers reserve more than a
+    plain worker, so fewer of those run together.
+    """
+    del cores
+    return max(1, swarm_ram_budget_mb(available_mb) // SWARM_WORKER_RAM_MB)
+
+
+def _render_lane(cam: dict, seen: set) -> str:
+    lane = f"render-{_slug(str(cam['name']))}"
+    number = 2
+    while lane in seen:
+        lane = f"render-{_slug(str(cam['name']))}-{number}"
+        number += 1
+    seen.add(lane)
+    return lane
+
+
+def _group_output_tasks(group: dict) -> list[str]:
+    mode = group["mode"]
+    ids = [str(part["id"]) for part in group["parts"]]
+    if mode == "geometry":
+        return [f"part:{i}" for i in ids]
+    if mode in ("bevel", "color", "cuts"):
+        return [f"{mode}:{i}" for i in ids]
+    if mode == "materials":
+        return [f"material:{i}" for i in ids]
+    if mode == "textures":
+        return [f"texture:{i}" for i in ids]
+    if mode == "lighting":
+        return [f"light:{x['name']}" for x in group["lights"]]
+    if mode == "scene_work":
+        return [f"scene:{x['key']}" for x in group["scene_work"]]
+    if mode == "scene_apply":
+        return ["apply-scene-settings"]
+    if mode == "camera":
+        return [f"camera:{cam['name']}" for cam in group["cameras"]]
+    if mode == "sculpt":
+        return [f"sculpt:{x['part_id']}:{x['index']}"
+                for x in group["sculpt_strokes"]]
+    if mode == "sculpt_merge":
+        return [f"sculpt-merge:{i}" for i in ids]
+    if mode == "collision":
+        return ["export-collision"]
+    return {"mesh": ["import-mesh"], "assembly": ["save-blend"],
+            "measure": ["measure"], "lod1": ["export-lod1"],
+            "lod2": ["export-lod2"], "export": ["export-glb"]}[mode]
+
+
+def coordinator_plan(groups: list[dict]) -> dict:
+    """The whole hierarchy in one plain record.
+
+    One main coordinator for the job, one coordinator for each
+    setting that has work, and only the workers that setting made
+    for this model. A small job therefore has a small swarm and a
+    big detailed job a bigger one, with no fixed counts anywhere.
+    """
+    settings = {}
+    for group in groups:
+        name = group.get("coordinator") or \
+            live_work.coordinator_for_lane(group["lane"])
+        settings.setdefault(name, {
+            "coordinator": name,
+            "label": live_work.coordinator_label(name),
+            "workers": []})["workers"].append(group["lane"])
+    return {"main_coordinator": "main",
+            "settings": list(settings.values()),
+            "coordinators": [dict(x) for x in domains_mod.COORDINATORS],
+            "idle_coordinators": [
+                x["key"] for x in domains_mod.COORDINATORS
+                if x["key"] not in settings]}
+
+
 def live_work_plan(desc: dict, out_dir: Path | None = None) -> list[dict]:
-    """The exact Blender tasks a scene build will perform, in order.
+    """The swarm plan: every worker, its tasks, and its dependencies.
 
     This reads the same payload as the generated scripts, so part,
     cutter, camera, export, and render identities cannot drift from
-    the work Blender actually receives. Blender geometry and renders
-    are sequential processes; the plan does not pretend otherwise.
+    the work Blender actually receives.
     """
     payload = build_payload(desc, out_dir or Path("."), _slug(desc["name"]))
-    tasks = [
-        live_work.task("start-blender", "process", "Start Blender",
-                       "blender_geometry"),
-        live_work.task("scene-setup", "scene", "Set up the Blender scene",
-                       "blender_geometry"),
-    ]
-    for part in payload["parts"]:
-        center = [part["min"][i] + part["size"][i] / 2 for i in range(3)]
-        if part["type"] == "display_base":
-            label = f"Build display base {part['id']}"
-        elif part.get("stage") == "effects":
-            label = f"Build effects part {part['id']}"
-        elif part.get("stage") == "detail":
-            label = f"Build detail part {part['id']}"
-        else:
-            label = f"Build part {part['id']}"
+    tasks: list[dict] = []
+    groups = swarm_groups(payload)
+    outputs = {group["lane"]: _group_output_tasks(group)
+               for group in groups}
+    last_for_part: dict[str, str] = {}
+    for group in groups:
+        lane, mode = group["lane"], group["mode"]
+        waiting = [task_id for dep in group["depends_on"]
+                   for task_id in outputs[dep]]
+        location = None
+        if mode == "sculpt" and group["sculpt_strokes"]:
+            location = sculpt_mod.stroke_center_cm(
+                group["sculpt_strokes"][0]["stroke"])
+        elif mode == "scene_work" and group["scene_work"]:
+            location = group["scene_work"][0].get("location_cm")
+        elif mode == "lighting" and group["lights"]:
+            light = group["lights"][0]
+            location = (light.get("position_cm")
+                        if light.get("type") != "sun" else None)
+        elif group["parts"]:
+            location = _part_center(group["parts"][0])
+        elif group["cameras"]:
+            location = group["cameras"][0]["position_cm"]
         tasks.append(live_work.task(
-            f"part:{part['id']}", "part", label, "blender_geometry",
-            part_id=part["id"], location_cm=center, spatial=True))
-    for part in payload["parts"]:
-        if part.get("subtract"):
-            center = [part["min"][i] + part["size"][i] / 2 for i in range(3)]
+            f"worker:{lane}", "process",
+            f"{live_work.lane_label(lane)} worker starting Blender", lane,
+            part_id=(group["parts"][0]["id"] if location and group["parts"]
+                     else None),
+            location_cm=location, spatial=location is not None,
+            depends_on=waiting))
+        tasks.append(live_work.task(
+            f"setup:{lane}", "scene",
+            f"{live_work.lane_label(lane)} setting up its scene", lane,
+            depends_on=[f"worker:{lane}"]))
+        setup = f"setup:{lane}"
+
+        def part_task(task_id, kind, label, part, extra=()):
             tasks.append(live_work.task(
-                f"cuts:{part['id']}", "cuts",
-                f"Cut openings in {part['id']}", "blender_geometry",
-                part_id=part["id"], location_cm=center, spatial=True))
-    if payload.get("mesh_file"):
-        tasks.append(live_work.task(
-            "import-mesh", "mesh", "Import the scene mesh",
-            "blender_geometry"))
-    tasks.extend([
-        live_work.task("lighting", "lighting", "Add scene lighting",
-                       "blender_geometry"),
-        live_work.task("measure", "measure", "Measure the built meshes",
-                       "blender_geometry"),
-    ])
+                task_id, kind, label, lane, part_id=part["id"],
+                location_cm=_part_center(part), spatial=True,
+                depends_on=[setup, *extra]))
+
+        if mode == "geometry":
+            for part in group["parts"]:
+                if part["type"] == "display_base":
+                    label = f"Build display base {part['id']}"
+                elif part.get("stage") == "effects":
+                    label = f"Build effects part {part['id']}"
+                elif part.get("stage") == "detail":
+                    label = f"Build detail part {part['id']}"
+                else:
+                    label = f"Build part {part['id']}"
+                part_task(f"part:{part['id']}", "part", label, part)
+                last_for_part[part["id"]] = f"part:{part['id']}"
+        elif mode == "sculpt":
+            by_id = {p["id"]: p for p in group["parts"]}
+            for stroke in group["sculpt_strokes"]:
+                part = by_id[stroke["part_id"]]
+                tool = stroke["stroke"]["tool"]
+                tasks.append(live_work.task(
+                    f"sculpt:{part['id']}:{stroke['index']}", "sculpt",
+                    f"Sculpt {tool} on {part['id']}", lane,
+                    part_id=part["id"],
+                    location_cm=sculpt_mod.stroke_center_cm(
+                        stroke["stroke"]),
+                    spatial=True,
+                    depends_on=[setup, f"part:{part['id']}"]))
+        elif mode == "sculpt_merge":
+            for part in group["parts"]:
+                part_task(f"sculpt-merge:{part['id']}", "sculpt",
+                          f"Merge sculpting on {part['id']}", part,
+                          waiting)
+                last_for_part[part["id"]] = f"sculpt-merge:{part['id']}"
+        elif mode in ("bevel", "color", "materials", "textures", "cuts"):
+            words = {
+                "bevel": ("bevel", "Soften edges on {}"),
+                "color": ("color", "Color {}"),
+                "materials": ("material", "Make material for {}"),
+                "textures": ("texture", "Texture {}"),
+                "cuts": ("cuts", "Cut openings in {}"),
+            }[mode]
+            for part in group["parts"]:
+                before = last_for_part.get(part["id"])
+                task_id = f"{words[0]}:{part['id']}"
+                part_task(task_id, mode, words[1].format(part["id"]), part,
+                          [before] if before else [])
+                last_for_part[part["id"]] = task_id
+        elif mode == "lighting":
+            for light in group["lights"]:
+                place = (light.get("position_cm")
+                         if light.get("type") != "sun" else None)
+                tasks.append(live_work.task(
+                    f"light:{light['name']}", "lighting",
+                    f"Place {light.get('role', 'light')} light "
+                    f"{light['name']}", lane,
+                    part_id=light.get("source_part"),
+                    location_cm=place, spatial=place is not None,
+                    depends_on=[setup]))
+        elif mode == "scene_work":
+            for item in group["scene_work"]:
+                tasks.append(live_work.task(
+                    f"scene:{item['key']}", item["domain"],
+                    item["label"], lane, part_id=item.get("part_id"),
+                    location_cm=item.get("location_cm"),
+                    spatial=item.get("location_cm") is not None,
+                    depends_on=[setup, *waiting]))
+        elif mode == "scene_apply":
+            tasks.append(live_work.task(
+                "apply-scene-settings", "assembly",
+                "Apply scene settings in order", lane,
+                depends_on=[setup, *waiting]))
+        elif mode == "camera":
+            for cam in group["cameras"]:
+                tasks.append(live_work.task(
+                    f"camera:{cam['name']}", "camera",
+                    f"Place camera {cam['name']}", lane,
+                    location_cm=cam["position_cm"], spatial=True,
+                    depends_on=[setup]))
+        elif mode == "mesh":
+            tasks.append(live_work.task(
+                "import-mesh", "mesh", "Import the scene mesh", lane,
+                depends_on=[setup]))
+        elif mode == "collision":
+            for part in group["parts"]:
+                part_task(f"collision:{part['id']}", "collision",
+                          f"Collision box for {part['id']}", part)
+            tasks.append(live_work.task(
+                "export-collision", "export", "Export collision boxes",
+                lane, depends_on=[f"collision:{p['id']}"
+                                  for p in group["parts"]]))
+        elif mode == "assembly":
+            tasks.append(live_work.task(
+                "assembly", "assembly", "Assemble the swarm scenes", lane,
+                depends_on=[setup, *waiting]))
+            tasks.append(live_work.task(
+                "save-blend", "export", "Save the Blender scene", lane,
+                depends_on=["assembly"]))
+        elif mode == "measure":
+            tasks.append(live_work.task(
+                "measure", "measure", "Measure the built meshes", lane,
+                depends_on=[setup, *waiting]))
+        elif mode in ("lod1", "lod2"):
+            tasks.append(live_work.task(
+                f"export-{mode}", "export",
+                f"Export LOD {mode[-1]}", lane,
+                depends_on=[setup, *waiting]))
+        elif mode == "export":
+            tasks.append(live_work.task(
+                "export-glb", "export", "Export the model", lane,
+                depends_on=[setup, *waiting]))
+
+    build_done = [task_id for group in groups
+                  if group["mode"] in ("assembly", "scene_apply",
+                                       "measure", "lod1",
+                                       "lod2", "export", "collision")
+                  for task_id in outputs[group["lane"]]]
+    tasks.append(live_work.task(
+        "render-engine", "render_setup", "Choose the render engine",
+        "blender_render", depends_on=build_done))
+    seen: set = set()
     for cam in payload["cameras"]:
+        lane = _render_lane(cam, seen)
         tasks.append(live_work.task(
-            f"camera:{cam['name']}", "camera",
-            f"Place camera {cam['name']}", "blender_geometry",
-            location_cm=cam["position_cm"], spatial=True))
-    if payload.get("game_ready"):
-        tasks.extend([
-            live_work.task("export-lod1", "export", "Export LOD 1",
-                           "blender_geometry"),
-            live_work.task("export-lod2", "export", "Export LOD 2",
-                           "blender_geometry"),
-            live_work.task("export-collision", "export",
-                           "Export collision boxes", "blender_geometry"),
-        ])
-    tasks.extend([
-        live_work.task("export-glb", "export", "Export the model",
-                       "blender_geometry"),
-        live_work.task("save-blend", "export", "Save the Blender scene",
-                       "blender_geometry"),
-        live_work.task("render-engine", "render_setup",
-                       "Choose the render engine", "blender_render"),
-        live_work.task("open-render-scene", "render_setup",
-                       "Open the scene for rendering", "blender_render"),
-    ])
-    for cam in payload["cameras"]:
+            f"worker:{lane}", "process",
+            f"{live_work.lane_label(lane)} worker starting Blender", lane,
+            location_cm=cam["look_at_cm"], spatial=True,
+            depends_on=["render-engine"]))
+        tasks.append(live_work.task(
+            f"open-render:{cam['file']}", "render_setup",
+            f"Open the scene for {cam['name']}", lane,
+            depends_on=[f"worker:{lane}"]))
         tasks.append(live_work.task(
             f"render:{cam['file']}", "render", f"Render {cam['name']}",
-            "blender_render", location_cm=cam["look_at_cm"], spatial=True))
+            lane, location_cm=cam["look_at_cm"], spatial=True,
+            depends_on=[f"open-render:{cam['file']}"]))
     return tasks
 
 
@@ -462,6 +1026,10 @@ def render_build_template(payload: dict) -> str:
     dict first, then the surface colour as an RGB tuple. Same two
     replaces, same order as generate_script always did."""
     script = _BUILD_TEMPLATE.replace("__PAYLOAD__", repr(payload))
+    script = script.replace("__SCULPT_SOURCE__",
+                            sculpt_mod.template_source())
+    script = script.replace("__DOMAIN_SOURCE__",
+                            domains_mod.BLENDER_SOURCE)
     script = script.replace("__LIVE_EVENT_HELPER__", _LIVE_EVENT_TEMPLATE)
     return script.replace("__SURFACE__", repr(_hex_rgb(payload["surface"])))
 
@@ -519,16 +1087,20 @@ def _resolve_mesh_file(desc: dict, out_dir: Path):
 
 
 def generate_render_script(desc: dict, out_dir: Path, slug: str,
-                           live_context=None, live_tasks=None) -> str:
+                           live_context=None, live_tasks=None,
+                           cameras=None, start_task=None, open_task=None,
+                           render_threads=None, source="blender-render") -> str:
     """The RENDER script (P3): opens the .blend the build script saved
     and renders every camera in it. The engine comes from the DS_ENGINE
     environment variable (set by the caller); resolution, samples and
     denoise come from the description's resolved "render" block, with
     the pre-v1.6 budget.preview_px as the resolution fallback."""
     data = scene_data(desc)
-    cameras = [{"name": cam["name"],
-                "file": "render-" + _slug(str(cam["name"])) + ".png"}
-               for cam in list(data["cameras"]) + [{"name": "Iso (auto)"}]]
+    if cameras is None:
+        cameras = [{"name": cam["name"],
+                    "file": "render-" + _slug(str(cam["name"])) + ".png"}
+                   for cam in domains_mod.expand_cameras(data["cameras"])
+                   + [{"name": "Iso (auto)"}]]
     render = desc.get("render") or {}
     res = render.get("resolution_px")
     if not isinstance(res, int):
@@ -537,9 +1109,11 @@ def generate_render_script(desc: dict, out_dir: Path, slug: str,
         "out": str(out_dir), "slug": slug, "cameras": cameras,
         "res": res, "samples": render.get("samples", 24),
         "denoise": bool(render.get("denoise", False)),
+        "start_task": start_task, "open_task": open_task,
+        "render_threads": render_threads,
     }
     payload.update(_live_payload_fields(
-        live_context, live_tasks, "blender-render"))
+        live_context, live_tasks, source))
     script = _RENDER_TEMPLATE.replace("__PAYLOAD__", repr(payload))
     return script.replace("__LIVE_EVENT_HELPER__", _LIVE_EVENT_TEMPLATE)
 
@@ -663,6 +1237,7 @@ def render_material_preview(spec: dict, workspace, exe=None,
 
 _LIVE_EVENT_TEMPLATE = r'''
 import json as _ds_json
+import os as _ds_os
 import time as _ds_time
 _DS_EVENT_SEQUENCE = [0]
 
@@ -670,19 +1245,23 @@ def _ds_event(event, task_id=None, phase=None, detail=None):
     context = D.get("live_context")
     if not context:
         return
-    item = (D.get("live_tasks") or {}).get(task_id, {}) if task_id else {}
+    planned = D.get("live_tasks") or {}
+    if task_id and planned and task_id not in planned:
+        return
+    item = planned.get(task_id, {}) if task_id else {}
     _DS_EVENT_SEQUENCE[0] += 1
     row = {
         "job": context.get("job"), "stage": context.get("stage"),
         "attempt": context.get("attempt"), "event": event,
-        "lane": item.get("lane"), "task_id": task_id,
+        "lane": item.get("lane"), "coordinator": item.get("coordinator"),
+        "task_id": task_id,
         "task_kind": item.get("kind"), "label": item.get("label"),
         "part_id": item.get("part_id"),
         "location_cm": item.get("location_cm"),
         "spatial": bool(item.get("spatial")), "phase": phase,
         "detail": detail or "", "source": D.get("live_source", "blender"),
         "source_sequence": _DS_EVENT_SEQUENCE[0],
-        "source_time": _ds_time.time(), "data": {},
+        "source_time": _ds_time.time(), "data": {"pid": _ds_os.getpid()},
     }
     print("SKULLPT_EVENT " + _ds_json.dumps(row, separators=(",", ":")),
           flush=True)
@@ -697,8 +1276,8 @@ D = __PAYLOAD__
 OUT = D["out"]
 os.makedirs(OUT, exist_ok=True)
 __LIVE_EVENT_HELPER__
-_ds_event("task_completed", "start-blender")
-_ds_event("task_started", "scene-setup")
+_ds_event("task_completed", D.get("start_task") or "start-blender")
+_ds_event("task_started", D.get("setup_task") or "scene-setup")
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
@@ -711,7 +1290,7 @@ bg = world.node_tree.nodes["Background"]
 sr, sg, sb = (max(0.0, min(1.0, float(c))) for c in __SURFACE__)
 bg.inputs[0].default_value = (sr, sg, sb, 1.0)
 bg.inputs[1].default_value = 0.6
-_ds_event("task_completed", "scene-setup")
+_ds_event("task_completed", D.get("setup_task") or "scene-setup")
 '''
 
 # The material section, shared by the build script and the preview
@@ -1046,20 +1625,38 @@ def _brick_node(nt, links, vec, width, row_height, bias, mortar):
     links.new(vec, brick.inputs["Vector"])
     return brick
 
-def make_material(part):
+def make_material(part, phase="full", mat=None):
+    # One recipe, three swarm phases plus the sequential whole:
+    # color creates the base (colour, metallic, roughness, glass,
+    # glow emission), materials adds an object recipe to that same
+    # material, textures adds a procedural surface. Full is the
+    # ordinary one-process build and keeps its exact old order.
     hex_color = part["color"]
     r = int(hex_color[1:3], 16) / 255.0
     g = int(hex_color[3:5], 16) / 255.0
     b = int(hex_color[5:7], 16) / 255.0
-    mat = bpy.data.materials.new(part["id"])
-    mat.use_nodes = True
+    if mat is None:
+        mat = bpy.data.materials.new(part["id"])
+        mat.use_nodes = True
     nt = mat.node_tree
     bsdf = nt.nodes["Principled BSDF"]
-    bsdf.inputs["Base Color"].default_value = (r, g, b, 1.0)
-    bsdf.inputs["Roughness"].default_value = part["roughness"]
-    bsdf.inputs["Metallic"].default_value = part["metallic"]
+    if phase in ("full", "color"):
+        bsdf.inputs["Base Color"].default_value = (r, g, b, 1.0)
+        bsdf.inputs["Roughness"].default_value = part["roughness"]
+        bsdf.inputs["Metallic"].default_value = part["metallic"]
     mspec = part.get("material_spec")
-    if mspec:
+    if phase == "color":
+        # A recipe part returns before glass and glow in the full
+        # build, so its color phase does the same.
+        if not mspec:
+            if part["glass"]:
+                bsdf.inputs["Alpha"].default_value = 0.35
+                mat.surface_render_method = "DITHERED"
+            if part["glow"]:
+                bsdf.inputs["Emission Color"].default_value = (r, g, b, 1.0)
+                bsdf.inputs["Emission Strength"].default_value = 2.0
+        return mat
+    if mspec and phase in ("full", "materials"):
         # Parametric recipes (v1.11 M2, v1.12 M7-M9, v1.13 M13-M14):
         # one branch per family, each producing color_out (the
         # colour socket, or None for glass, whose Base Color is
@@ -1692,8 +2289,10 @@ def make_material(part):
             links.new(bump_height, out_node.inputs["Displacement"])
             mat.cycles.displacement_method = "BOTH"
         return mat
+    if phase == "materials":
+        return mat
     texture = part.get("texture")
-    if texture:
+    if texture and phase in ("full", "textures"):
         # Procedural surface from noise, in object coordinates - no image
         # files, no UV dependence, cheap on a small PC.
         coord = nt.nodes.new("ShaderNodeTexCoord")
@@ -1725,10 +2324,10 @@ def make_material(part):
         nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
         nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
         nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-    if part["glass"]:
+    if phase == "full" and part["glass"]:
         bsdf.inputs["Alpha"].default_value = 0.35
         mat.surface_render_method = "DITHERED"
-    if part["glow"]:
+    if phase == "full" and part["glow"]:
         bsdf.inputs["Emission Color"].default_value = (r, g, b, 1.0)
         bsdf.inputs["Emission Strength"].default_value = 2.0
     return mat
@@ -1884,9 +2483,126 @@ def build_custom(part):
     uvs = [tuple(uv) for uv in mesh.get("uvs", [])]
     return _finish_mesh(part, verts, faces, uvs)
 
-MAT_STATS = {}
+MAT_STATS = dict(D.get("mat_stats") or {})
+# full is the ordinary one-process build. Every other mode is one
+# swarm worker: it loads only the scenes named in append_blends,
+# does only its own domain, and saves only its own folder.
+MODE = D.get("swarm_mode") or "full"
+__DOMAIN_SOURCE__
 
-for part in D["parts"]:
+def _append_scenes(paths):
+    for _blend in paths:
+        with bpy.data.libraries.load(_blend, link=False) as (_src, _dst):
+            _dst.objects = list(_src.objects)
+        for _obj in _dst.objects:
+            if _obj is not None and _obj.name not in scene.objects:
+                scene.collection.objects.link(_obj)
+
+def _add_bevel(part, obj):
+    if part.get("bevel") is not None:
+        # An explicit bevel_cm replaces the default softening
+        # (0 = sharp). Since v1.19 (C3) it applies to EVERY shape.
+        for mod in list(obj.modifiers):
+            if mod.type == "BEVEL":
+                obj.modifiers.remove(mod)
+        if float(part["bevel"]) > 0:
+            bevel = obj.modifiers.new("bevel", "BEVEL")
+            bevel.width = float(part["bevel"]) / 100.0
+            bevel.segments = 3
+    else:
+        bevel = obj.modifiers.new("soften", "BEVEL")
+        bevel.width = 0.012
+        bevel.segments = 2
+
+def _apply_displacement(part, obj, mat):
+    # True displacement (v1.13, M14): the socket is the truth. The
+    # SIMPLE level 2 subdivision is applied at once, before stats,
+    # exactly as the sequential build always did.
+    if not part.get("material_spec"):
+        return False
+    out_node = mat.node_tree.nodes.get("Material Output")
+    if out_node is None or not out_node.inputs["Displacement"].is_linked:
+        return False
+    subdiv = obj.modifiers.new("displace-subdiv", "SUBSURF")
+    subdiv.subdivision_type = "SIMPLE"
+    subdiv.levels = 2
+    subdiv.render_levels = 2
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=subdiv.name)
+    return True
+
+def _record_material(part, mat, displaced):
+    if part.get("material_spec"):
+        MAT_STATS[part["id"]] = {
+            "breadcrumb": part["material_spec"]["breadcrumb"],
+            "nodes": len(mat.node_tree.nodes),
+            "displacement": displaced,
+        }
+
+
+__SCULPT_SOURCE__
+
+def _subdivide_clay(part, obj):
+    levels = int(part.get("sculpt_resolution", 3))
+    if levels:
+        subdiv = obj.modifiers.new("clay", "SUBSURF")
+        subdiv.subdivision_type = "SIMPLE"
+        subdiv.levels = levels
+        subdiv.render_levels = levels
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.modifier_apply(modifier=subdiv.name)
+    for poly in obj.data.polygons:
+        poly.use_smooth = True
+    obj.data.update()
+
+def _clay_arrays(obj):
+    obj.data.update()
+    matrix = obj.matrix_world
+    normal_matrix = matrix.to_3x3().inverted().transposed()
+    vertices = [tuple(matrix @ v.co) for v in obj.data.vertices]
+    normals = []
+    for v in obj.data.vertices:
+        normal = normal_matrix @ v.normal
+        normals.append(tuple(normal.normalized()) if normal.length
+                       else (0.0, 0.0, 1.0))
+    neighbours = [[] for _ in vertices]
+    for edge in obj.data.edges:
+        a, b = edge.vertices
+        neighbours[a].append(b)
+        neighbours[b].append(a)
+    return vertices, normals, neighbours
+
+def _apply_sculpt_deltas(obj, total):
+    inverse = obj.matrix_world.to_3x3().inverted()
+    for index, delta in total.items():
+        obj.data.vertices[int(index)].co += inverse @ Vector(delta)
+    obj.data.update()
+
+def _sum_deltas(total, deltas):
+    for index, delta in deltas.items():
+        at = total.setdefault(int(index), [0.0, 0.0, 0.0])
+        for i in range(3):
+            at[i] += float(delta[i])
+
+def _sculpt_full(part, obj):
+    _subdivide_clay(part, obj)
+    arrays = _clay_arrays(obj)
+    total = {}
+    for stroke in part.get("sculpt") or []:
+        _sum_deltas(total, sculpt_delta(*arrays, stroke))
+    _apply_sculpt_deltas(obj, total)
+
+if MODE != "full" and D.get("append_blends"):
+    if MODE == "assembly":
+        _ds_event("task_started", "assembly", phase="merging worker scenes")
+    _append_scenes(D["append_blends"])
+    if MODE == "assembly":
+        _ds_event("task_completed", "assembly")
+
+for part in (D["parts"] if MODE in ("full", "geometry") else []):
     # A job that carries a real mesh does not rebuild the mesh's
     # stand-in boxes (T21/T30): the mesh itself is imported below and
     # already occupies that volume. Hand-added parts (floor, props)
@@ -1928,68 +2644,97 @@ for part in D["parts"]:
         obj = bpy.context.active_object
         obj.dimensions = (max(sz[0], 0.01), max(sz[1], 0.01), max(sz[2], 0.01))
         bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-        if part["type"] not in ("floor", "ground") and min(sz) > 0.03:
+        if MODE == "full" and not part.get("sculpt") and part["type"] not in ("floor", "ground") and min(sz) > 0.03:
             bevel = obj.modifiers.new("soften", "BEVEL")
             bevel.width = 0.012
             bevel.segments = 2
-    if part.get("bevel") is not None:
-        # An explicit bevel_cm replaces the default softening
-        # (0 = sharp). Since v1.19 (C3) it applies to EVERY shape -
-        # it used to reach only box/extrude, so a bevel written on a
-        # cylinder, lathe, tube, profile or wedge part was silently
-        # dropped and the part kept its razor edges.
-        for mod in list(obj.modifiers):
-            if mod.type == "BEVEL":
-                obj.modifiers.remove(mod)
-        if float(part["bevel"]) > 0:
-            bevel = obj.modifiers.new("bevel", "BEVEL")
-            bevel.width = float(part["bevel"]) / 100.0
-            bevel.segments = 3
+    if MODE == "full" and not part.get("sculpt") and part.get("bevel") is not None:
+        _add_bevel(part, obj)
     obj.name = part["id"]
+    if MODE == "geometry":
+        _ds_event("task_completed", "part:" + part["id"])
+        continue
+    if part.get("sculpt"):
+        _sculpt_full(part, obj)
+        if part.get("bevel_work"):
+            _add_bevel(part, obj)
     _ds_event("task_progress", "part:" + part["id"], phase="material",
               detail="Making the material for " + part["id"] + ".")
     mat = make_material(part)
     obj.data.materials.append(mat)
-    displaced = False
-    if part.get("material_spec"):
-        # True displacement (v1.13, M14): the material wires its
-        # bump height to the Displacement socket when the part
-        # asked for it and has a bump chain. The socket is the
-        # truth - no wiring, no subdivision, whatever the spec
-        # said. The subdivision is SIMPLE level 2 (16x triangles,
-        # the factor the budget gate counted) and is APPLIED at
-        # once: the GLB carries the dense mesh (glTF cannot carry
-        # true displacement), Cycles renders show the displaced
-        # surface, EEVEE shows bump. Applying it also bakes any
-        # bevel below it in the stack - correct geometry either
-        # way. Applied before stats, so stats count the dense mesh.
-        out_node = mat.node_tree.nodes.get("Material Output")
-        if out_node is not None and out_node.inputs["Displacement"].is_linked:
-            displaced = True
-            subdiv = obj.modifiers.new("displace-subdiv", "SUBSURF")
-            subdiv.subdivision_type = "SIMPLE"
-            subdiv.levels = 2
-            subdiv.render_levels = 2
-            obj.select_set(True)
-            bpy.context.view_layer.objects.active = obj
-            bpy.ops.object.modifier_apply(modifier=subdiv.name)
-    if part.get("material_spec"):
-        # Measured node counts (v1.11, M2): predicted host-side,
-        # recorded here so the build report can prove they match.
-        # "displacement" records whether the socket was actually
-        # wired - the build report compares it against the spec.
-        MAT_STATS[part["id"]] = {
-            "breadcrumb": part["material_spec"]["breadcrumb"],
-            "nodes": len(mat.node_tree.nodes),
-            "displacement": displaced,
-        }
-    if part["glow"]:
-        bpy.ops.object.light_add(type="POINT", location=(mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2] + sz[2] + 0.15))
-        lamp = bpy.context.active_object
-        lamp.name = part["id"] + " light"
-        lamp.data.energy = 60
-        lamp.data.color = (1.0, 0.75, 0.45)
+    displaced = _apply_displacement(part, obj, mat)
+    _record_material(part, mat, displaced)
     _ds_event("task_completed", "part:" + part["id"])
+
+if MODE == "sculpt":
+    _arrays = {}
+    for part in D["parts"]:
+        obj = bpy.data.objects.get(part["id"])
+        if obj is None or obj.type != "MESH":
+            raise RuntimeError("worker scene has no mesh for " + part["id"])
+        _subdivide_clay(part, obj)
+        _arrays[part["id"]] = _clay_arrays(obj)
+    _records = []
+    for _stroke in D.get("sculpt_strokes") or []:
+        _task = "sculpt:%s:%s" % (_stroke["part_id"], _stroke["index"])
+        _ds_event("task_started", _task, phase=_stroke["stroke"]["tool"])
+        _deltas = sculpt_delta(*_arrays[_stroke["part_id"]],
+                               _stroke["stroke"])
+        _records.append({
+            "part_id": _stroke["part_id"], "index": _stroke["index"],
+            "tool": _stroke["stroke"]["tool"],
+            "deltas": {str(i): d for i, d in sorted(_deltas.items())}})
+        _ds_event("task_completed", _task)
+    with open(os.path.join(OUT, D["slug"] + ".sculpt.json"), "w") as fh:
+        json.dump({"strokes": _records}, fh, indent=2)
+
+if MODE == "sculpt_merge":
+    _strokes = []
+    for _path in D.get("sculpt_delta_files") or []:
+        with open(_path) as fh:
+            _strokes.extend(json.load(fh)["strokes"])
+    _order = {p["id"]: i for i, p in enumerate(D["parts"])}
+    _strokes.sort(key=lambda x: (_order.get(x["part_id"], 0), x["index"]))
+    for part in D["parts"]:
+        _task = "sculpt-merge:" + part["id"]
+        _ds_event("task_started", _task, phase="sculpt merge")
+        obj = bpy.data.objects.get(part["id"])
+        if obj is None or obj.type != "MESH":
+            raise RuntimeError("worker scene has no mesh for " + part["id"])
+        _subdivide_clay(part, obj)
+        _total = {}
+        for _stroke in _strokes:
+            if _stroke["part_id"] == part["id"]:
+                _sum_deltas(_total, _stroke["deltas"])
+        _apply_sculpt_deltas(obj, _total)
+        _ds_event("task_completed", _task)
+
+# Focused cluster workers. Each loaded the previous worker's scene
+# above, touches only the parts named for its domain, and keeps the
+# sequential order: sculpt, bevel, color, recipes, textures, cuts.
+if MODE in ("bevel", "color", "materials", "textures"):
+    _words = {"bevel": "bevel", "color": "color",
+              "materials": "material", "textures": "texture"}
+    for part in D["parts"]:
+        _task = _words[MODE] + ":" + part["id"]
+        _ds_event("task_started", _task, phase=MODE)
+        obj = bpy.data.objects.get(part["id"])
+        if obj is None or obj.type != "MESH":
+            raise RuntimeError("worker scene has no mesh for " + part["id"])
+        if MODE == "bevel":
+            _add_bevel(part, obj)
+        elif MODE == "color":
+            obj.data.materials.append(make_material(part, phase="color"))
+        else:
+            mat = obj.data.materials[0] if obj.data.materials else None
+            if mat is None:
+                raise RuntimeError("color worker left no material for "
+                                   + part["id"])
+            make_material(part, phase=MODE, mat=mat)
+            if MODE == "materials":
+                _record_material(part, mat,
+                                 _apply_displacement(part, obj, mat))
+        _ds_event("task_completed", _task)
 
 def _make_cutter(spec, name):
     # Boolean cutter geometry (v1.19, C2): built only to be cut out
@@ -2035,7 +2780,7 @@ def _make_cutter(spec, name):
 # edges stay softened while the cut edges stay crisp. Cutters are
 # deleted as soon as their cut lands.
 CUTS = 0
-for part in D["parts"]:
+for part in (D["parts"] if MODE in ("full", "cuts") else []):
     cuts = part.get("subtract") or []
     if not cuts:
         continue
@@ -2062,7 +2807,7 @@ for part in D["parts"]:
     _ds_event("task_completed", "cuts:" + part["id"])
 print("DS_CUTS", CUTS)
 
-if D.get("mesh_file"):
+if MODE in ("full", "mesh") and D.get("mesh_file"):
     _ds_event("task_started", "import-mesh")
     # The real mesh behind the job (T21/T30): imported before stats,
     # LODs and the GLB export, so it counts everywhere the built parts
@@ -2101,13 +2846,49 @@ if D.get("mesh_file"):
     print("DS_MESH", D["mesh_file"])
     _ds_event("task_completed", "import-mesh")
 
-_ds_event("task_started", "lighting")
-sun_data = bpy.data.lights.new("Sun", "SUN")
-sun_data.energy = 2.2
-sun = bpy.data.objects.new("Sun", sun_data)
-scene.collection.objects.link(sun)
-sun.rotation_euler = (math.radians(50), math.radians(10), math.radians(-35))
-_ds_event("task_completed", "lighting")
+if MODE == "full" and D.get("append_blends"):
+    _ds_event("task_started", "assembly", phase="merging worker scenes")
+    _append_scenes(D["append_blends"])
+    _ds_event("task_completed", "assembly")
+
+# Lights and cameras are real objects, so a duplicate worker per
+# light or camera saves its own scene and assembly appends it. The
+# same functions run in a sequential build.
+for _light in (D.get("lights") or [] if MODE in ("full", "lighting") else []):
+    _ds_event("task_started", "light:" + _light["name"], phase="lighting")
+    _apply_light(_light)
+    _ds_event("task_completed", "light:" + _light["name"])
+
+for cam in (D["cameras"] if MODE in ("full", "camera") else []):
+    _ds_event("task_started", "camera:" + cam["name"])
+    _apply_camera(cam)
+    _ds_event("task_completed", "camera:" + cam["name"])
+
+# Post-assembly domains. A duplicate worker applies only its slice
+# to the assembled scene and writes what Blender read back; the
+# apply worker applies every record in plan order; a sequential
+# build applies the same items here, before measure and export.
+if MODE == "scene_work":
+    _item = D["scene_work"][0]
+    _ds_event("task_started", "scene:" + _item["key"],
+              phase=_item["domain"])
+    _records = _apply_scene_work([_item])
+    with open(os.path.join(OUT, D["slug"] + ".scene.json"), "w") as fh:
+        json.dump({"items": [_item], "records": _records}, fh, indent=2)
+    _ds_event("task_completed", "scene:" + _item["key"])
+if MODE == "scene_apply":
+    _ds_event("task_started", "apply-scene-settings",
+              phase="scene settings")
+    _items = []
+    for _path in D.get("scene_setting_files") or []:
+        with open(_path) as fh:
+            _items.extend(json.load(fh)["items"])
+    _records = _apply_scene_work(_items)
+    with open(os.path.join(OUT, D["slug"] + ".scene.json"), "w") as fh:
+        json.dump({"items": _items, "records": _records}, fh, indent=2)
+    _ds_event("task_completed", "apply-scene-settings")
+if MODE == "full" and D.get("scene_work"):
+    _apply_scene_work(D["scene_work"])
 
 # Rendering is the second phase (generate_render_script): the build
 # script creates the camera objects and stops. The render script opens
@@ -2160,42 +2941,35 @@ def _mesh_measure(em, matrix):
         centroid = (0.0, 0.0, 0.0)
     return volume, area, centroid
 
-_ds_event("task_started", "measure")
-dg = bpy.context.evaluated_depsgraph_get()
-stats = {"parts": {}, "total_tris": 0, "materials": MAT_STATS,
-         "wear_nodes": len(_WEAR_GROUP.nodes) if _WEAR_GROUP else 0}
-for o in scene.objects:
-    if o.type != "MESH":
-        continue
-    eo = o.evaluated_get(dg)
-    em = eo.to_mesh()
-    tris = 0
-    for poly in em.polygons:
-        tris += max(0, len(poly.vertices) - 2)
-    volume, area, centroid = _mesh_measure(em, eo.matrix_world)
-    stats["parts"][o.name] = {"tris": tris, "uv": bool(o.data.uv_layers),
-                              "volume_m3": round(volume, 6),
-                              "area_m2": round(area, 6),
-                              "centroid_m": [round(v, 4) for v in centroid]}
-    stats["total_tris"] += tris
-    eo.to_mesh_clear()
-with open(os.path.join(OUT, D["slug"] + ".stats.json"), "w") as fh:
-    json.dump(stats, fh, indent=2)
-print("DS_STATS total_tris", stats["total_tris"])
-_ds_event("task_completed", "measure")
+if MODE in ("full", "measure"):
+    _ds_event("task_started", "measure")
+    dg = bpy.context.evaluated_depsgraph_get()
+    stats = {"parts": {}, "total_tris": 0, "materials": MAT_STATS,
+             "wear_nodes": (len(_WEAR_GROUP.nodes) if _WEAR_GROUP else int(D.get("wear_nodes") or 0))}
+    for o in scene.objects:
+        if o.type != "MESH":
+            continue
+        eo = o.evaluated_get(dg)
+        em = eo.to_mesh()
+        tris = 0
+        for poly in em.polygons:
+            tris += max(0, len(poly.vertices) - 2)
+        volume, area, centroid = _mesh_measure(em, eo.matrix_world)
+        stats["parts"][o.name] = {"tris": tris, "uv": bool(o.data.uv_layers),
+                                  "volume_m3": round(volume, 6),
+                                  "area_m2": round(area, 6),
+                                  "centroid_m": [round(v, 4) for v in centroid]}
+        stats["total_tris"] += tris
+        eo.to_mesh_clear()
+    with open(os.path.join(OUT, D["slug"] + ".stats.json"), "w") as fh:
+        json.dump(stats, fh, indent=2)
+    print("DS_STATS total_tris", stats["total_tris"])
+    _ds_event("task_completed", "measure")
 
-for cam in D["cameras"]:
-    _ds_event("task_started", "camera:" + cam["name"])
-    cam_data = bpy.data.cameras.new(cam["name"])
-    cam_obj = bpy.data.objects.new(cam["name"], cam_data)
-    scene.collection.objects.link(cam_obj)
-    cam_obj.location = tuple(v / 100.0 for v in cam["position_cm"])
-    look_at(cam_obj, tuple(v / 100.0 for v in cam["look_at_cm"]))
-    _ds_event("task_completed", "camera:" + cam["name"])
 
-if D["game_ready"]:
+if (MODE == "full" and D["game_ready"]) or MODE in ("lod1", "lod2", "collision"):
     mesh_objs = [o for o in scene.objects if o.type == "MESH"]
-    for ratio, suffix in ((0.5, "lod1"), (0.25, "lod2")):
+    for ratio, suffix in [x for x in ((0.5, "lod1"), (0.25, "lod2")) if MODE == "full" or MODE == x[1]]:
         _ds_event("task_started", "export-" + suffix)
         lod_path = os.path.join(OUT, D["slug"] + "_" + suffix + ".glb")
         # LOD export (v1.10, N53): DECIMATE in the stack, evaluated
@@ -2230,51 +3004,74 @@ if D["game_ready"]:
             mod.show_render = render
         print("DS_LOD", lod_path)
         _ds_event("task_completed", "export-" + suffix)
-    _ds_event("task_started", "export-collision")
-    ucx_objs = []
-    for part in D["parts"]:
-        mn = [v / 100.0 for v in part["min"]]
-        sz = [max(v / 100.0, 0.01) for v in part["size"]]
-        center = (mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2] + sz[2] / 2)
-        bpy.ops.mesh.primitive_cube_add(location=center)
-        o = bpy.context.active_object
-        o.dimensions = tuple(sz)
-        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-        o.name = "UCX_" + part["id"]
-        ucx_objs.append(o)
-    if D.get("character"):
-        # The human gets a collision box too (v1.7, T26): a character
-        # job may have no prop parts at all, and without this its
-        # collision export would be empty.
-        cb = D["character"]["bounds"]
-        mn = [v / 100.0 for v in cb["min"]]
-        sz = [max(v / 100.0, 0.01) for v in cb["size"]]
-        center = (mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2] + sz[2] / 2)
-        bpy.ops.mesh.primitive_cube_add(location=center)
-        o = bpy.context.active_object
-        o.dimensions = tuple(sz)
-        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-        o.name = "UCX_character"
-        ucx_objs.append(o)
-    bpy.ops.object.select_all(action="DESELECT")
-    for o in ucx_objs:
-        o.select_set(True)
-    collision_path = os.path.join(OUT, D["slug"] + "_collision.glb")
-    bpy.ops.export_scene.gltf(filepath=collision_path, export_format="GLB", use_selection=True)
-    bpy.ops.object.select_all(action="DESELECT")
-    print("DS_COLLISION", collision_path)
-    _ds_event("task_completed", "export-collision")
+    if MODE in ("full", "collision"):
+        ucx_objs = []
+        for part in (D.get("collision_parts") or D["parts"]):
+            _ds_event("task_started", "collision:" + part["id"], phase="collision")
+            mn = [v / 100.0 for v in part["min"]]
+            sz = [max(v / 100.0, 0.01) for v in part["size"]]
+            center = (mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2] + sz[2] / 2)
+            bpy.ops.mesh.primitive_cube_add(location=center)
+            o = bpy.context.active_object
+            o.dimensions = tuple(sz)
+            bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+            o.name = "UCX_" + part["id"]
+            ucx_objs.append(o)
+            _ds_event("task_completed", "collision:" + part["id"])
+        if D.get("character"):
+            # The human gets a collision box too (v1.7, T26): a character
+            # job may have no prop parts at all, and without this its
+            # collision export would be empty.
+            cb = D["character"]["bounds"]
+            mn = [v / 100.0 for v in cb["min"]]
+            sz = [max(v / 100.0, 0.01) for v in cb["size"]]
+            center = (mn[0] + sz[0] / 2, mn[1] + sz[1] / 2, mn[2] + sz[2] / 2)
+            bpy.ops.mesh.primitive_cube_add(location=center)
+            o = bpy.context.active_object
+            o.dimensions = tuple(sz)
+            bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+            o.name = "UCX_character"
+            ucx_objs.append(o)
+        _ds_event("task_started", "export-collision")
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in ucx_objs:
+            o.select_set(True)
+        collision_path = os.path.join(OUT, D["slug"] + "_collision.glb")
+        bpy.ops.export_scene.gltf(filepath=collision_path, export_format="GLB", use_selection=True)
+        bpy.ops.object.select_all(action="DESELECT")
+        print("DS_COLLISION", collision_path)
+        _ds_event("task_completed", "export-collision")
 
-_ds_event("task_started", "export-glb")
-glb_path = os.path.join(OUT, D["slug"] + ".glb")
-bpy.ops.export_scene.gltf(filepath=glb_path, export_format="GLB")
-print("DS_GLB", glb_path)
-_ds_event("task_completed", "export-glb")
-_ds_event("task_started", "save-blend")
-blend_path = os.path.join(OUT, D["slug"] + ".blend")
-bpy.ops.wm.save_as_mainfile(filepath=blend_path)
-print("DS_BLEND", blend_path)
-_ds_event("task_completed", "save-blend")
+if MODE == "export" or (MODE == "full" and D.get("export_glb", True)):
+    _ds_event("task_started", "export-glb")
+    glb_path = os.path.join(OUT, D["slug"] + ".glb")
+    bpy.ops.export_scene.gltf(filepath=glb_path, export_format="GLB")
+    print("DS_GLB", glb_path)
+    _ds_event("task_completed", "export-glb")
+if MODE not in ("full", "measure"):
+    # The worker's own record: what its scene holds, any material
+    # node counts it measured, and its real resident memory, so
+    # the RAM reservations stay answerable to fact.
+    _rss = None
+    try:
+        for _line in open("/proc/self/status"):
+            if _line.startswith("VmRSS:"):
+                _rss = int(_line.split()[1]) // 1024
+    except Exception:
+        pass
+    with open(os.path.join(OUT, D["slug"] + ".stats.json"), "w") as fh:
+        json.dump({"parts": {}, "total_tris": 0, "materials": MAT_STATS,
+                   "wear_nodes": len(_WEAR_GROUP.nodes) if _WEAR_GROUP else 0,
+                   "objects": sorted(o.name for o in scene.objects),
+                   "mode": MODE, "rss_mb": _rss}, fh, indent=2)
+if MODE in ("full", "geometry", "sculpt_merge", "bevel", "color", "materials",
+            "textures", "cuts", "lighting", "camera", "mesh", "assembly",
+            "scene_apply"):
+    _ds_event("task_started", "save-blend")
+    blend_path = os.path.join(OUT, D["slug"] + ".blend")
+    bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+    print("DS_BLEND", blend_path)
+    _ds_event("task_completed", "save-blend")
 print("DS_DONE")
 '''
 
@@ -2353,6 +3150,9 @@ D = __PAYLOAD__
 OUT = D["out"]
 os.makedirs(OUT, exist_ok=True)
 __LIVE_EVENT_HELPER__
+if D.get("start_task"):
+    _ds_event("task_completed", D["start_task"])
+    _ds_event("task_started", D.get("open_task") or "open-render-scene")
 
 blend_path = os.path.join(OUT, D["slug"] + ".blend")
 bpy.ops.wm.open_mainfile(filepath=blend_path)
@@ -2370,7 +3170,12 @@ if scene.render.engine == "CYCLES":
 scene.render.resolution_x = int(D["res"])
 scene.render.resolution_y = int(int(D["res"]) * 0.75)
 scene.render.image_settings.file_format = "PNG"
-_ds_event("task_completed", "open-render-scene")
+if D.get("render_threads"):
+    # Parallel render workers share the PC instead of each
+    # spawning a thread per core on top of the others.
+    scene.render.threads_mode = "FIXED"
+    scene.render.threads = int(D["render_threads"])
+_ds_event("task_completed", D.get("open_task") or "open-render-scene")
 
 for cam in D["cameras"]:
     _ds_event("task_started", "render:" + cam["file"], phase="rendering")
@@ -2573,7 +3378,7 @@ def _expected_outputs(desc: dict, slug: str) -> list[str]:
     names = [f"{slug}.blend", f"{slug}.glb", f"{slug}.stats.json"]
     if desc.get("game_ready"):
         names += [f"{slug}_lod1.glb", f"{slug}_lod2.glb", f"{slug}_collision.glb"]
-    for cam in list(data["cameras"]) + [{"name": "Iso (auto)"}]:
+    for cam in domains_mod.expand_cameras(data["cameras"]) + [{"name": "Iso (auto)"}]:
         safe = _slug(str(cam["name"]))
         names.append(f"render-{safe}.png")
     return names
@@ -2622,7 +3427,7 @@ def _build_outputs(desc: dict, slug: str) -> list[str]:
 def _render_outputs(desc: dict, slug: str) -> list[str]:
     data = scene_data(desc)
     return ["render-" + _slug(str(cam["name"])) + ".png"
-            for cam in list(data["cameras"]) + [{"name": "Iso (auto)"}]]
+            for cam in domains_mod.expand_cameras(data["cameras"]) + [{"name": "Iso (auto)"}]]
 
 
 class _BlenderStream:
@@ -2647,6 +3452,7 @@ class _BlenderStream:
         self._saved = 0
         self._best = 0.0
         self._last_sent = 0.0
+        self._lock = threading.Lock()
 
     def _event(self, line: str) -> dict | None:
         row = live_work.parse_stream_line(line)
@@ -2657,6 +3463,10 @@ class _BlenderStream:
         return row
 
     def build_line(self, line: str) -> None:
+        with self._lock:
+            self._build_line(line)
+
+    def _build_line(self, line: str) -> None:
         row = self._event(line)
         if row is not None:
             self._send(str(row.get("label") or row.get("event")), 0.1)
@@ -2664,6 +3474,10 @@ class _BlenderStream:
         self._send(line, 0.1)
 
     def render_line(self, line: str) -> None:
+        with self._lock:
+            self._render_line(line)
+
+    def _render_line(self, line: str) -> None:
         row = self._event(line)
         if row is not None:
             frac = 0.25 + 0.75 * (self._saved / self._expected)
@@ -2690,11 +3504,333 @@ class _BlenderStream:
         self._progress("export", text[:120], self._best)
 
 
+def _worker_outputs(group: dict) -> list[str]:
+    lane, mode = group["lane"], group["mode"]
+    if mode == "sculpt":
+        return [f"{lane}.sculpt.json", f"{lane}.stats.json"]
+    if mode == "scene_work":
+        return [f"{lane}.scene.json", f"{lane}.stats.json"]
+    if mode == "scene_apply":
+        return [f"{lane}.blend", f"{lane}.scene.json",
+                f"{lane}.stats.json"]
+    if mode == "measure":
+        return [f"{lane}.stats.json"]
+    if mode in ("lod1", "lod2"):
+        return [f"{lane}_{mode}.glb", f"{lane}.stats.json"]
+    if mode == "collision":
+        return [f"{lane}_collision.glb", f"{lane}.stats.json"]
+    if mode == "export":
+        return [f"{lane}.glb", f"{lane}.stats.json"]
+    return [f"{lane}.blend", f"{lane}.stats.json"]
+
+
+def _run_swarm(exe, desc, out_dir, slug, build_path, *, cancel=None,
+               progress=None, live_context=None, live_tasks=None,
+               event_sink=None, host_event=None) -> str:
+    """Run the worker graph, then place its finished files.
+
+    Every worker is a separate Blender process writing only its own
+    folder. A worker starts when the workers it loads have finished
+    and its RAM reservation fits the budget measured at the start;
+    the rest wait, which is the backpressure that keeps an 8 GB PC
+    out of swap without capping how many workers a stage may plan.
+    A failed worker is retried once, its dependents never start, and
+    independent workers keep their artifacts. Cancel reaches every
+    running Blender through the cancellable subprocess path and no
+    queued worker starts after it. Assembly order is plan order, so
+    finishing order cannot change the model.
+    """
+    from . import governor
+    base = build_payload(desc, out_dir, slug)
+    groups = swarm_groups(base)
+    tasks = list(live_tasks or [])
+    budget = swarm_ram_budget_mb()
+    root = out_dir / "swarm"
+    root.mkdir(parents=True, exist_ok=True)
+    progress_lock = threading.Lock()
+    results: dict[str, dict] = {}
+    results_lock = threading.Lock()
+
+    def safe_progress(*args):
+        if progress is not None:
+            with progress_lock:
+                progress(*args)
+
+    safe_progress("export",
+                  f"Swarm: {len(groups)} workers, "
+                  f"{swarm_worker_cap_from_budget(budget)} plain workers "
+                  f"fit the {budget} MB memory budget",
+                  0.05)
+
+    def run_worker(group):
+        lane, mode = group["lane"], group["mode"]
+        if cancel is not None and cancel.is_set():
+            raise governor.Cancelled("swarm cancelled")
+        worker_dir = root / lane
+        worker_dir.mkdir(parents=True, exist_ok=True)
+        payload = copy.deepcopy(base)
+        payload.update({
+            "parts": copy.deepcopy(group["parts"]),
+            "cameras": copy.deepcopy(group["cameras"]),
+            "out": str(worker_dir), "slug": lane, "game_ready": False,
+            "swarm_mode": mode,
+            "start_task": f"worker:{lane}", "setup_task": f"setup:{lane}",
+            "lights": copy.deepcopy(group["lights"]),
+            "scene_work": copy.deepcopy(group["scene_work"]),
+            "scene_setting_files": [
+                str(root / name / f"{name}.scene.json")
+                for name in group["setting_lanes"]],
+            "export_glb": False,
+            "append_blends": [str(root / name / f"{name}.blend")
+                              for name in group["input_lanes"]],
+            "mat_stats": {}, "wear_nodes": 0, "collision_parts": [],
+            "sculpt_strokes": copy.deepcopy(group["sculpt_strokes"]),
+            "sculpt_delta_files": [
+                str(root / name / f"{name}.sculpt.json")
+                for name in group["sculpt_delta_lanes"]],
+        })
+        if mode != "mesh":
+            payload["mesh_file"] = None
+        if mode == "measure":
+            # Material node counts were measured by the materials
+            # workers that made the recipes; the final stats carry
+            # them rather than guessing from the merged scene.
+            with results_lock:
+                done = list(results.values())
+            for row in done:
+                payload["mat_stats"].update(
+                    row["stats"].get("materials") or {})
+                payload["wear_nodes"] = max(
+                    payload["wear_nodes"],
+                    int(row["stats"].get("wear_nodes") or 0))
+        own = [t for t in tasks if t.get("lane") == lane]
+        payload.update(_live_payload_fields(
+            live_context, own, f"blender-{lane}"))
+        script = worker_dir / f"{lane}.blender.py"
+        script.write_text(render_build_template(payload), encoding="utf-8")
+        stream = _BlenderStream(safe_progress, 1, event_sink=event_sink)
+        expected = _worker_outputs(group)
+        log = ""
+        for attempt in (1, 2):
+            if cancel is not None and cancel.is_set():
+                raise governor.Cancelled("swarm cancelled")
+            for name in expected:
+                (worker_dir / name).unlink(missing_ok=True)
+            if host_event is not None:
+                host_event("task_started", f"worker:{lane}",
+                           detail=(f"{live_work.lane_label(lane)} worker "
+                                   f"started (attempt {attempt})."))
+            log = _run_blender(exe, script, "BLENDER_EEVEE_NEXT",
+                               timeout=1200, cancel=cancel,
+                               on_line=stream.build_line)
+            if all((worker_dir / name).exists()
+                   and (worker_dir / name).stat().st_size
+                   for name in expected):
+                stats = json.loads(
+                    (worker_dir / f"{lane}.stats.json").read_text(
+                        encoding="utf-8"))
+                manifest = {
+                    "lane": lane, "role": group["role"], "mode": mode,
+                    "cluster": group["cluster"],
+                    "parts": [p["id"] for p in group["parts"]],
+                    "cameras": [c["name"] for c in group["cameras"]],
+                    "lights": [x["name"] for x in group["lights"]],
+                    "scene_work": [x["key"]
+                                   for x in group["scene_work"]],
+                    "depends_on": list(group["depends_on"]),
+                    "input_lanes": list(group["input_lanes"]),
+                    "coordinator": group["coordinator"],
+                    "ram_mb": group["ram_mb"], "outputs": expected,
+                    "attempt": attempt,
+                }
+                tmp = worker_dir / "manifest.json.tmp"
+                tmp.write_text(json.dumps(manifest, indent=2),
+                               encoding="utf-8")
+                tmp.replace(worker_dir / "manifest.json")
+                row = {"group": group, "dir": worker_dir, "log": log,
+                       "manifest": manifest, "stats": stats}
+                with results_lock:
+                    results[lane] = row
+                return row
+        raise RuntimeError(
+            f"the {live_work.lane_label(lane)} worker did not finish "
+            f"after one retry. Last lines from Blender:\n"
+            + "\n".join(log.strip().splitlines()[-8:]))
+
+    errors: list[str] = []
+    failed: set[str] = set()
+    pending = list(groups)
+    active: dict = {}
+    reserved = 0
+    max_at_once = 0
+    max_reserved = 0
+    cancelled = False
+    with ThreadPoolExecutor(max_workers=max(1, len(groups)),
+                            thread_name_prefix="skullpt-swarm") as pool:
+        while pending or active:
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+            if not cancelled:
+                blocked = [g for g in pending
+                           if any(dep in failed for dep in g["depends_on"])]
+                for group in blocked:
+                    pending.remove(group)
+                    failed.add(group["lane"])
+                for group in list(pending):
+                    if not all(dep in results
+                               for dep in group["depends_on"]):
+                        continue
+                    # One worker always runs, even when the measured
+                    # budget is smaller than its reservation: the
+                    # governor already let the job start, and a
+                    # queue that can never move helps nobody.
+                    if active and reserved + group["ram_mb"] > budget:
+                        continue
+                    pending.remove(group)
+                    reserved += group["ram_mb"]
+                    active[pool.submit(run_worker, group)] = group
+                    max_at_once = max(max_at_once, len(active))
+                    max_reserved = max(max_reserved, reserved)
+            if not active:
+                break
+            done, _waiting = wait(active, timeout=0.1,
+                                  return_when=FIRST_COMPLETED)
+            for future in done:
+                group = active.pop(future)
+                reserved -= group["ram_mb"]
+                try:
+                    future.result()
+                except governor.Cancelled:
+                    cancelled = True
+                    failed.add(group["lane"])
+                except Exception as exc:  # keep independent artifacts
+                    failed.add(group["lane"])
+                    errors.append(str(exc))
+    if cancelled:
+        raise governor.Cancelled("swarm cancelled")
+    if errors:
+        raise RuntimeError("; ".join(errors))
+
+    ordered = [results[g["lane"]] for g in groups]
+    by_lane = {row["group"]["lane"]: row for row in ordered}
+    placements = {
+        # The scene-settings apply scene is the final scene when a
+        # job carries post-assembly work; plain jobs place assembly.
+        ("assembly-scene-settings"
+         if "assembly-scene-settings" in by_lane else "assembly"):
+            (("assembly-scene-settings.blend"
+              if "assembly-scene-settings" in by_lane
+              else "assembly.blend"), f"{slug}.blend"),
+        "measure": ("measure.stats.json", f"{slug}.stats.json"),
+        "model-export": ("model-export.glb", f"{slug}.glb"),
+        "lod1": ("lod1_lod1.glb", f"{slug}_lod1.glb"),
+        "lod2": ("lod2_lod2.glb", f"{slug}_lod2.glb"),
+        "collision": ("collision_collision.glb", f"{slug}_collision.glb"),
+    }
+    for lane, (source, target) in placements.items():
+        if lane in by_lane:
+            shutil.copy2(by_lane[lane]["dir"] / source, out_dir / target)
+    # The attempt keeps the assembly script under the name the
+    # build has always carried; every worker script sits beside its
+    # own scene under swarm/.
+    shutil.copy2(root / "assembly" / "assembly.blender.py", build_path)
+    (root / "swarm.json").write_text(json.dumps({
+        "worker_cap": swarm_worker_cap_from_budget(budget),
+        "ram_budget_mb": budget,
+        "ram_reserve_mb": SWARM_RAM_RESERVE_MB,
+        "plain_worker_ram_mb": SWARM_WORKER_RAM_MB,
+        "scene_worker_ram_mb": SWARM_SCENE_RAM_MB,
+        "max_workers_at_once": max_at_once,
+        "max_reserved_mb": max_reserved,
+        "setting_map": SWARM_SETTING_MAP,
+        "coordinators": coordinator_plan(groups),
+        "workers": [r["manifest"] for r in ordered],
+    }, indent=2), encoding="utf-8")
+    return "\n".join(r["log"] for r in ordered)
+
+
+def swarm_worker_cap_from_budget(budget_mb: int) -> int:
+    return max(1, int(budget_mb) // SWARM_WORKER_RAM_MB)
+
+
+def _run_render_swarm(exe, desc, out_dir, slug, engine, timeout, *,
+                      cancel=None, progress=None, live_context=None,
+                      live_tasks=None, event_sink=None, host_event=None,
+                      only_files=None) -> str:
+    """One Blender render worker per camera, RAM gated.
+
+    Renders reserve far more memory than build workers and share
+    the PC's threads between the workers that fit, so two Cycles
+    renders do not each spawn a thread per core. A camera whose
+    render does not land is left missing for the caller's engine
+    fallback, exactly as the one-process render left it.
+    """
+    from . import governor
+    payload = build_payload(desc, out_dir, slug)
+    seen: set = set()
+    workers = []
+    for cam in payload["cameras"]:
+        lane = _render_lane(cam, seen)
+        if only_files is None or cam["file"] in only_files:
+            workers.append((lane, cam))
+    if not workers:
+        return ""
+    budget = swarm_ram_budget_mb()
+    cap = max(1, budget // SWARM_RENDER_RAM_MB)
+    cores = os.cpu_count() or 2
+    threads = max(1, -(-cores // min(cap, len(workers))))
+    root = out_dir / "swarm"
+    stream = _BlenderStream(progress, len(payload["cameras"]),
+                            event_sink=event_sink)
+
+    def run_one(item):
+        lane, cam = item
+        if cancel is not None and cancel.is_set():
+            raise governor.Cancelled("swarm cancelled")
+        folder = root / lane
+        folder.mkdir(parents=True, exist_ok=True)
+        own = [t for t in (live_tasks or []) if t.get("lane") == lane]
+        script = folder / f"{lane}.render.py"
+        script.write_text(generate_render_script(
+            desc, out_dir, slug, live_context=live_context,
+            live_tasks=own,
+            cameras=[{"name": cam["name"], "file": cam["file"]}],
+            start_task=f"worker:{lane}",
+            open_task=f"open-render:{cam['file']}",
+            render_threads=threads, source=f"blender-{lane}"),
+            encoding="utf-8")
+        if host_event is not None:
+            host_event("task_started", f"worker:{lane}",
+                       detail=(f"{live_work.lane_label(lane)} worker "
+                               f"started with {engine}."))
+        log = _run_blender(exe, script, engine, timeout=timeout,
+                           cancel=cancel, on_line=stream.render_line)
+        landed = ((out_dir / cam["file"]).exists()
+                  and (out_dir / cam["file"]).stat().st_size > 0)
+        if landed:
+            manifest = {"lane": lane, "role": "render", "mode": "render",
+                        "cameras": [cam["name"]], "outputs": [cam["file"]],
+                        "engine": engine, "ram_mb": SWARM_RENDER_RAM_MB,
+                        "render_threads": threads}
+            tmp = folder / "manifest.json.tmp"
+            tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            tmp.replace(folder / "manifest.json")
+        return log
+
+    logs = {}
+    with ThreadPoolExecutor(max_workers=min(cap, len(workers)),
+                            thread_name_prefix="skullpt-render") as pool:
+        futures = {pool.submit(run_one, item): item[0] for item in workers}
+        for future, lane in futures.items():
+            logs[lane] = future.result()
+    return "\n".join(logs[lane] for lane, _cam in workers)
+
+
 def export_blender_with_build_script(desc: dict, out_dir: Path,
                                      build_script_fn, kind_word: str,
                                      cancel=None, progress=None,
                                      live_context=None, live_tasks=None,
-                                     event_sink=None) -> list[str]:
+                                     event_sink=None, swarm=False) -> list[str]:
     """The shared two-phase Blender run (v1.7, T26): the scene exporter
     and the character exporter differ only in the build script they
     run and the word their error messages use - everything else
@@ -2721,14 +3857,17 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
             "and run the build again.")
     out_dir.mkdir(parents=True, exist_ok=True)
     slug = _slug(desc["name"])
-    if live_context is not None:
+    if swarm:
+        build_script = None
+    elif live_context is not None:
         build_script = build_script_fn(
             desc, out_dir, slug, live_context=live_context,
             live_tasks=live_tasks)
     else:
         build_script = build_script_fn(desc, out_dir, slug)
     build_path = out_dir / f"{slug}.blender.py"
-    build_path.write_text(build_script, encoding="utf-8")
+    if build_script is not None:
+        build_path.write_text(build_script, encoding="utf-8")
     render_script = generate_render_script(
         desc, out_dir, slug, live_context=live_context,
         live_tasks=live_tasks)
@@ -2765,9 +3904,17 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
 
     # Phase one: build. The build script ignores DS_ENGINE, but the
     # runner needs a value; EEVEE is the name it has always carried.
-    host_event("task_started", "start-blender")
-    build_log = _run_blender(exe, build_path, "BLENDER_EEVEE_NEXT", timeout=1200,
-                             cancel=cancel, on_line=stream.build_line)
+    if swarm:
+        build_log = _run_swarm(
+            exe, desc, out_dir, slug, build_path, cancel=cancel,
+            progress=progress, live_context=live_context,
+            live_tasks=live_tasks, event_sink=event_sink,
+            host_event=host_event)
+    else:
+        host_event("task_started", "start-blender")
+        build_log = _run_blender(exe, build_path, "BLENDER_EEVEE_NEXT",
+                                 timeout=1200, cancel=cancel,
+                                 on_line=stream.build_line)
     build_expected = _build_outputs(desc, slug)
     build_landed = _landed(out_dir, build_expected)
     missing_build = [n for n in build_expected if n not in build_landed]
@@ -2796,9 +3943,17 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
     host_event("task_completed", "render-engine",
                detail=f"Using {engine_used}.")
     timeout = 600 if engine_used == "BLENDER_EEVEE_NEXT" else 1500
-    host_event("task_started", "open-render-scene")
-    render_log = _run_blender(exe, render_path, engine_used, timeout=timeout,
-                              cancel=cancel, on_line=stream.render_line)
+    if swarm:
+        render_log = _run_render_swarm(
+            exe, desc, out_dir, slug, engine_used, timeout, cancel=cancel,
+            progress=progress, live_context=live_context,
+            live_tasks=live_tasks, event_sink=event_sink,
+            host_event=host_event)
+    else:
+        host_event("task_started", "open-render-scene")
+        render_log = _run_blender(exe, render_path, engine_used,
+                                  timeout=timeout, cancel=cancel,
+                                  on_line=stream.render_line)
     render_expected = _render_outputs(desc, slug)
     render_landed = _landed(out_dir, render_expected)
     if len(render_landed) < len(render_expected) and engine_used == "BLENDER_EEVEE_NEXT":
@@ -2811,9 +3966,21 @@ def export_blender_with_build_script(desc: dict, out_dir: Path,
         engine_used = "CYCLES"
         host_event("task_completed", "render-engine",
                    detail="Using CYCLES after the EEVEE fallback.")
-        host_event("task_started", "open-render-scene")
-        render_log = _run_blender(exe, render_path, engine_used, timeout=1500,
-                                  cancel=cancel, on_line=stream.render_line)
+        if swarm:
+            # Only the cameras EEVEE missed run again, each in its
+            # own Cycles worker.
+            render_log = _run_render_swarm(
+                exe, desc, out_dir, slug, engine_used, 1500, cancel=cancel,
+                progress=progress, live_context=live_context,
+                live_tasks=live_tasks, event_sink=event_sink,
+                host_event=host_event,
+                only_files={n for n in render_expected
+                            if n not in render_landed})
+        else:
+            host_event("task_started", "open-render-scene")
+            render_log = _run_blender(exe, render_path, engine_used,
+                                      timeout=1500, cancel=cancel,
+                                      on_line=stream.render_line)
         render_landed = _landed(out_dir, render_expected)
     landed = _landed(out_dir, expected)
     missing = [n for n in expected if n not in landed]
@@ -2865,4 +4032,5 @@ def export_blender_scene(desc: dict, out_dir: Path,
                                             cancel=cancel, progress=progress,
                                             live_context=live_context,
                                             live_tasks=live_tasks,
-                                            event_sink=event_sink)
+                                            event_sink=event_sink,
+                                            swarm=live_context is not None)

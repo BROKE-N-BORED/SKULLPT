@@ -1,23 +1,101 @@
 # SKULLPT — Changelog
 
-## Unreleased - Live visible work (in the tree, not a release)
+## v1.20 - 2026-12-15 - Statue stages, clay sculpting, and the swarm
 
-Statue stage builds now write a structured event record in the exact
-attempt folder while the backend runs. Blender streams flushed events
-for scene setup, each part and its material phase, boolean cuts,
-lighting, measuring, cameras, exports, render setup, and each render;
-SKULLPT adds physics, machine checks, the game-ready gate, critic,
-cancel, failure, and Library filing. The Statue Stages window shows a
-native live viewport beside the final render. A part appears only
-after its backend task completes. A coloured cursor appears only for
-an active spatial task and points at that task's real location.
-Blender geometry and rendering remain sequential, so the window does
-not invent simultaneous agents. Activity shows queued, working, done,
-failed, cancelled, and skipped work, and the record reconstructs the
-same state after the window reopens. The version stays 1.19; this is
-local unreleased work.
+### One coordinator, setting coordinators, workers
 
-## Unreleased - Statue stages (in the tree, not a release)
+Statue stage builds are run by one main coordinator. Under it, each
+setting that has real work has its own coordinator, and that
+coordinator makes only the workers this model needs: form, detail,
+effects, presentation, sculpting, bevel and edges, modifiers, cuts
+and booleans, UVs, color, materials, textures and surface, shader
+wiring, geometry nodes, lighting, cameras, animation, rigging,
+constraints, drivers, shape keys, physics and simulation, particles,
+compositing, color management, imported mesh, collision, assembly,
+measure, LOD, model export, rendering and output, machine checks,
+the game-ready gate, critic, and Library. Every Blender domain
+SKULLPT can drive has its lead in one registry, and every lead can
+make more workers for any job that needs them. A lead with no work
+in a job makes no worker and stays one quiet line in Activity.
+A small job gets a small swarm. A big detailed job gets a bigger one.
+There are no fixed worker counts and no three-worker ceiling.
+
+Parts are split into nearby places, so duplicate workers do the same
+job in different spaces at the same time. Each Blender worker is its
+own process with its own folder, script, scene or delta file, stats,
+and manifest. The main coordinator keeps the order and the memory:
+workers start when the scenes they load are ready and their memory
+reservation fits the RAM measured on this PC, and the rest wait
+instead of swapping an 8 GB machine. A failed worker is retried
+once, independent workers keep their work, cancel stops running and
+queued workers, and assembly always merges in plan order. Renders
+are one worker per camera. Physics, machine checks, and the
+game-ready gate are small separate processes. The critic and Library
+filing are named host lanes because one may hold a live seat and the
+other moves the job's own state.
+
+Live work shows only real backend events. A coloured arrow marks a
+real active worker at its real place, and Hide worker labels turns
+the name pills off while the arrows stay. Activity shows the main
+coordinator, each setting coordinator, and its workers in plain
+words. You can orbit, pan, and zoom while work runs, and reopening
+shows the same recorded state.
+
+### Cameras, lighting, animation, rigging, wiring, and the rest
+
+Cameras are whole cameras now: position and target, `lens_mm`,
+focus by distance or target with `aperture_fstop`, clip start and
+end, shift, and `turntable_views` for evenly spaced views around
+the target. One worker places each camera or view, and one render
+worker renders each. Old cameras keep their exact meaning.
+
+A `lighting` block says the scene's light in plain terms:
+`exposure` in stops, `world` colour and strength, real `fog`, and
+`lights` with a name, role (key, fill, rim, practical, or any plain
+word), type (sun, point, spot, area), place, target or rotation,
+energy, colour, shadow, and size or angle. Lamp parts take their
+own `light` settings or the `glow` defaults, and the old fixed 60 W
+lamp that blew renders out is now 8 W unless the job says otherwise.
+One worker per light, plus an environment worker when world, fog,
+or exposure is written. Lighting rides through every statue stage,
+and Presentation keeps his own cameras first, then the standard
+views.
+
+A `blender` block carries the other domains: `animation` (timeline
+and keyframed object channels, one worker per channel), `rigging`
+(an armature, one worker per bone, whole parts weighted to bones),
+`wiring` (shader node chains, geometry node groups, Blender
+constraints, drivers), `uvs`, `modifiers`, `shape_keys`,
+`particles`, `rigid_bodies`, `compositing` (glare and denoise), and
+`color_management`. These need the built objects, so each duplicate
+worker loads the assembled scene, applies only its slice in Blender,
+and writes what Blender read back; one apply worker then applies
+every record in plan order, because world and scene settings cannot
+be appended like objects. A sequential build applies the same items
+with the same functions in the same order.
+
+Honest limits: real basic operations, not the whole of Blender.
+Animation is object channels with no pose-bone tracks yet, weights
+are whole parts to bones with no painted falloff, shader wiring is
+a noise to roughness chain, geometry nodes subdivide or transform,
+compositing is glare and denoise, and settings are written in the
+Description File; there is no editor window for them yet.
+
+### Real clay tools
+
+A part may carry `sculpt` brush strokes in scene centimetres: pull,
+push, carve, crease, smooth, and detail, with `sculpt_resolution`
+for how much clay there is to move. Sculpting subdivides the part
+and moves real mesh vertices. Duplicate sculpt workers take
+different tools and places of one body at the same time; each writes
+only its own vertex deltas, and one merge worker applies them in
+description order, so two workers never write one mesh. A job with
+no sculpt settings is never given invented sculpting. These are
+real deformation tools, not a promise of video-level artistry, and
+there is no brush window yet: strokes are written in the
+Description File.
+
+### Statue stages
 
 Scene jobs can use a five-stage statue pipeline: clay Anatomy, clay
 Detail, clay Effects, real-material Color, and Presentation on a
@@ -32,11 +110,9 @@ Descriptions gain backward-compatible `statue_stages` and part
 `stage` fields; unmarked parts are anatomy. Real `shard` and `swirl`
 geometry is shared by Blender, the viewport preview, and triangle
 estimates. Imported and cloud meshes are refused plainly because one
-mesh cannot yet be split into anatomy, detail, and effects. The
-version stays 1.19; this change has not been assigned or shipped as
-a release.
+mesh cannot yet be split into anatomy, detail, and effects.
 
-## Unreleased - Settings tabs (in the tree, not a release)
+### Settings tabs
 
 Settings is compartmentalized into Engines, Keys, Render, and
 Workspace tabs instead of one long scroll. Engines keeps the status
@@ -51,11 +127,9 @@ The same sweep found one other genuine stacked-scroll case: the
 Render window side panel. It now has Parts, Renders, and Settings
 tabs, with the viewport always visible and the same part editor,
 render thumbnails, job render settings, and bake action. Natural
-lists and single-topic forms were left alone. The version stays
-1.19 here because that number is already used and this change has
-not been assigned or shipped as a release.
+lists and single-topic forms were left alone.
 
-## Unreleased - P2-14 parts physics (in the tree, not a release)
+### P2-14 parts physics
 
 Parts can now carry their real physical properties, so a model
 stops being just a shape: an optional `physics` block on any part

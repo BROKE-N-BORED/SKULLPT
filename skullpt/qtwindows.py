@@ -4114,11 +4114,30 @@ model, every kept snapshot, and front, side, back, and close-up
 renders into the Library. Imported and cloud meshes cannot be split
 into these part stages yet.</p>
 <p>While a stage builds, <b>Live work</b> shows the model developing
-in the native viewport. A part appears only after the backend confirms
-it, and a coloured cursor marks only a real active task at its real
-location. Activity names queued, working, done, and failed tasks.
-Drag to orbit, right drag to pan, and scroll to zoom while work runs.
-<b>Final render</b> is the saved snapshot you judge.</p>
+in the native viewport. One main coordinator runs the job. Each
+setting that has work has its own coordinator, and it makes only the
+workers this model needs, in the places they are needed: form,
+sculpting, edges, modifiers, UVs, color, materials, textures, shader
+and geometry node wiring, cuts, lighting, cameras, animation,
+rigging, constraints, drivers, shape keys, physics, particles,
+compositing, color management, renders, checks, and the rest. One
+worker per light, camera, bone, animation channel, or node chain,
+and duplicates wherever the job has more of them. Leads with no work
+in a job stay one quiet line in Activity. A small job gets a small
+swarm and a big detailed job gets a bigger one. A coloured arrow
+marks only a real active worker at its real place. <b>Hide worker
+labels</b> turns the name pills off while the arrows stay. Workers
+run together only while they fit this PC's measured memory, and the
+rest wait. Activity shows the main coordinator, each setting, and
+its workers. Drag to orbit, right drag to pan, and scroll to zoom
+while work runs. <b>Final render</b> is the saved snapshot you
+judge.</p>
+<p>A part can carry real clay strokes in its Description File:
+<b>sculpt</b> with pull, push, carve, crease, smooth, and detail
+brushes in scene centimetres. Sculpt workers take different tools
+and places of one body at the same time and one merge worker applies
+their vertex changes in order. No sculpt settings means no sculpting
+is invented. There is no brush window yet.</p>
 <h3>Pictures</h3>
 <p>Type "picture of a wooden sign" in the chat to generate reference
 pictures. Keep the ones you like in the Images window; the first kept

@@ -27,7 +27,51 @@ LANES = {
     "skullpt_checks": {"label": "SKULLPT checks", "color": "#63d68a"},
     "critic": {"label": "Critic", "color": "#b58cff"},
     "library": {"label": "Library", "color": "#ff7eb6"},
+    "form": {"label": "Form", "color": "#f5a623"},
+    "detail": {"label": "Detail", "color": "#63d68a"},
+    "effects": {"label": "Effects", "color": "#35c4d8"},
+    "presentation": {"label": "Presentation", "color": "#ff7eb6"},
+    "bevel": {"label": "Bevel and edges", "color": "#ffd166"},
+    "sculpt": {"label": "Sculpt", "color": "#ff9e64"},
+    "color": {"label": "Color", "color": "#ff8a5c"},
+    "materials": {"label": "Materials", "color": "#c792ea"},
+    "textures": {"label": "Textures and surface", "color": "#7ee0c3"},
+    "cuts": {"label": "Cuts and openings", "color": "#ff6b6b"},
+    "lighting": {"label": "Lighting", "color": "#ffe08a"},
+    "camera": {"label": "Camera", "color": "#b58cff"},
+    "cameras": {"label": "Cameras", "color": "#b58cff"},
+    "mesh": {"label": "Imported mesh", "color": "#f5a623"},
+    "collision": {"label": "Collision", "color": "#8ce8a8"},
+    "assembly": {"label": "Assembly", "color": "#e8e4d8"},
+    "measure": {"label": "Measure", "color": "#a8d8ea"},
+    "lod1": {"label": "LOD 1", "color": "#6fe0ee"},
+    "lod2": {"label": "LOD 2", "color": "#4fb8d8"},
+    "model-export": {"label": "Model export", "color": "#e8c88a"},
+    "render": {"label": "Render", "color": "#35c4d8"},
+    "physics": {"label": "Physics and mass", "color": "#9be15d"},
+    "checks": {"label": "Machine checks", "color": "#63d68a"},
+    "game-ready": {"label": "Game-ready gate", "color": "#7ed6a5"},
+    "lod": {"label": "LOD", "color": "#6fe0ee"},
+    "main": {"label": "Main coordinator", "color": "#e8e4d8"},
+    "modifiers": {"label": "Modifiers", "color": "#ffd166"},
+    "uvs": {"label": "UVs", "color": "#7ee0c3"},
+    "wiring": {"label": "Shader wiring", "color": "#c792ea"},
+    "geometry-nodes": {"label": "Geometry nodes", "color": "#6fe0ee"},
+    "animation": {"label": "Animation", "color": "#ff9e64"},
+    "rigging": {"label": "Rigging", "color": "#ff7eb6"},
+    "constraints": {"label": "Constraints", "color": "#a8d8ea"},
+    "drivers": {"label": "Drivers", "color": "#8ce8a8"},
+    "shape-keys": {"label": "Shape keys", "color": "#ffb86b"},
+    "particles": {"label": "Particles", "color": "#f2e57e"},
+    "compositing": {"label": "Compositing", "color": "#b58cff"},
+    "color-management": {"label": "Color management",
+                         "color": "#e8c88a"},
 }
+# Longest first, so model-export and game-ready win over any shorter
+# prefix. Duplicate lanes are role-region-number (form-left-1,
+# bevel-form-left-1, camera-front, render-front): the role keeps its
+# colour family and each duplicate gets its own shade.
+_LANE_ROLES = tuple(sorted(LANES, key=len, reverse=True))
 
 _TASK_STATUS = {
     "task_queued": "queued",
@@ -45,17 +89,85 @@ _TERMINAL_STAGE = {
 }
 
 
+def _lane_role(lane: str) -> str | None:
+    for role in _LANE_ROLES:
+        if lane == role or lane.startswith(role + "-"):
+            return role
+    return None
+
+
+def coordinator_for_lane(lane: str | None) -> str:
+    """The setting coordinator one worker reports to.
+
+    The hierarchy is deliberately simple: one main coordinator for
+    the job, one coordinator for each setting that has work, and
+    the workers that setting actually needs.
+    """
+    lane = str(lane or "skullpt")
+    if lane in ("lod1", "lod2"):
+        return "lod"
+    if lane == "blender_render":
+        return "render"
+    if lane == "skullpt_checks":
+        return "checks"
+    if lane == "cameras":
+        return "camera"
+    return _lane_role(lane) or lane
+
+
+def coordinator_label(coordinator: str | None) -> str:
+    coordinator = str(coordinator or "skullpt")
+    if coordinator == "sculpt":
+        return "Sculpting"
+    if coordinator == "camera":
+        return "Cameras"
+    return LANES.get(coordinator, {}).get(
+        "label", coordinator.replace("-", " ").replace("_", " "))
+
+
 def lane_label(lane: str | None) -> str:
-    return LANES.get(str(lane or ""), {}).get("label", str(lane or "SKULLPT"))
+    lane = str(lane or "SKULLPT")
+    if lane in LANES:
+        return LANES[lane]["label"]
+    role = _lane_role(lane)
+    if role is None:
+        return lane.replace("-", " ").replace("_", " ")
+    rest = lane[len(role):].strip("-")
+    words = rest.replace("-", " ").replace("_", " ")
+    return f"{LANES[role]['label']} {words}".strip()
 
 
 def lane_color(lane: str | None) -> str:
-    return LANES.get(str(lane or ""), {}).get("color", "#e8e4d8")
+    lane = str(lane or "")
+    if lane in LANES:
+        return LANES[lane]["color"]
+    role = _lane_role(lane)
+    if role is None:
+        return "#e8e4d8"
+    base = LANES[role]["color"]
+    # A stable shade per duplicate: the same lane always draws the
+    # same colour after reopening, and neighbours in one role do
+    # not share one. The shift stays small enough to read as the
+    # role family on the dark viewport.
+    seed = 0
+    for ch in lane:
+        seed = (seed * 31 + ord(ch)) % 997
+    factor = 0.72 + (seed % 9) * 0.07
+    channels = []
+    for i in (1, 3, 5):
+        value = int(base[i:i + 2], 16)
+        if factor > 1.0:
+            value = round(value + (255 - value) * (factor - 1.0))
+        else:
+            value = round(value * factor)
+        channels.append(max(0, min(255, value)))
+    return "#%02x%02x%02x" % tuple(channels)
 
 
 def task(task_id: str, kind: str, label: str, lane: str, *,
          part_id: str | None = None, location_cm=None,
-         spatial: bool = False) -> dict:
+         spatial: bool = False, depends_on=None,
+         coordinator: str | None = None) -> dict:
     """One planned unit of real backend work."""
     return {
         "id": str(task_id),
@@ -66,6 +178,8 @@ def task(task_id: str, kind: str, label: str, lane: str, *,
         "location_cm": ([float(v) for v in location_cm]
                         if location_cm is not None else None),
         "spatial": bool(spatial and location_cm is not None),
+        "depends_on": list(depends_on or []),
+        "coordinator": coordinator or coordinator_for_lane(lane),
     }
 
 
@@ -147,7 +261,10 @@ def reconstruct(events: list[dict]) -> dict:
                 "detail": "",
                 "started_time": None,
                 "finished_time": None,
-                "starts": 0,
+                "starts": 0, "pid": None,
+                "depends_on": list(row.get("depends_on") or []),
+                "coordinator": (row.get("coordinator")
+                                or coordinator_for_lane(row.get("lane"))),
             }
             order.append(task_id)
         item = tasks[task_id]
@@ -161,6 +278,8 @@ def reconstruct(events: list[dict]) -> dict:
                 item[field] = row[key]
         item["spatial"] = bool(item.get("spatial") or row.get("spatial"))
         item["status"] = _TASK_STATUS[event]
+        if isinstance(row.get("data"), dict) and row["data"].get("pid"):
+            item["pid"] = row["data"]["pid"]
         if row.get("phase") is not None:
             item["phase"] = row["phase"]
         if row.get("detail"):
@@ -188,7 +307,7 @@ def reconstruct(events: list[dict]) -> dict:
                 "label": row["label"],
                 "phase": row.get("phase"),
                 "location_cm": list(row["location_cm"]),
-                "color": lane_color(row["lane"]),
+                "color": lane_color(row["lane"]), "pid": row.get("pid"),
             })
     counts = {name: sum(1 for row in rows if row["status"] == name)
               for name in ("queued", "active", "done", "failed",
@@ -208,7 +327,57 @@ def reconstruct(events: list[dict]) -> dict:
         "counts": counts,
         "last_event": events[-1] if events else None,
         "event_count": len(events),
+        "roles": _roles(rows, terminal),
+        "settings": _settings(rows, terminal),
+        "main_coordinator": "main",
     }
+
+
+def _roles(rows, terminal):
+    roles = {}
+    for row in rows:
+        role = roles.setdefault(row["lane"], {
+            "lane": row["lane"], "label": lane_label(row["lane"]),
+            "color": lane_color(row["lane"]), "tasks": [],
+            "active": None, "counts": {}})
+        role["tasks"].append(row)
+    for role in roles.values():
+        role["counts"] = {name: sum(1 for r in role["tasks"]
+                                    if r["status"] == name)
+                          for name in ("queued", "active", "done",
+                                       "failed", "cancelled", "skipped")}
+        if terminal:
+            role["counts"]["active"] = 0
+        else:
+            role["active"] = next((r for r in role["tasks"]
+                                   if r["status"] == "active"), None)
+    return list(roles.values())
+
+
+def _settings(rows, terminal):
+    """Setting coordinators, each with its workers, in plan order."""
+    settings = {}
+    for row in rows:
+        name = row.get("coordinator") or coordinator_for_lane(row["lane"])
+        setting = settings.setdefault(name, {
+            "coordinator": name, "label": coordinator_label(name),
+            "color": lane_color(name), "workers": [], "tasks": [],
+            "counts": {}})
+        setting["tasks"].append(row)
+        if row["lane"] not in [w["lane"] for w in setting["workers"]]:
+            setting["workers"].append({
+                "lane": row["lane"], "label": lane_label(row["lane"]),
+                "color": lane_color(row["lane"]), "tasks": []})
+        next(w for w in setting["workers"]
+             if w["lane"] == row["lane"])["tasks"].append(row)
+    for setting in settings.values():
+        setting["counts"] = {
+            name: sum(1 for r in setting["tasks"] if r["status"] == name)
+            for name in ("queued", "active", "done", "failed",
+                         "cancelled", "skipped")}
+        if terminal:
+            setting["counts"]["active"] = 0
+    return list(settings.values())
 
 
 class EventRecorder:
@@ -232,7 +401,7 @@ class EventRecorder:
             self._tasks[row["id"]] = {
                 key: row.get(key) for key in
                 ("id", "kind", "label", "lane", "part_id",
-                 "location_cm", "spatial")
+                 "location_cm", "spatial", "depends_on", "coordinator")
             }
 
     @property
@@ -276,6 +445,10 @@ class EventRecorder:
                 "part_id": item.get("part_id"),
                 "location_cm": item.get("location_cm"),
                 "spatial": bool(item.get("spatial")),
+                "depends_on": list(item.get("depends_on") or []),
+                "coordinator": (item.get("coordinator")
+                                or coordinator_for_lane(
+                                    lane or item.get("lane"))),
                 "phase": phase,
                 "detail": str(detail or ""),
                 "source": str(source),

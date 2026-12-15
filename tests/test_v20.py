@@ -1219,8 +1219,11 @@ class LodTemplateTests(unittest.TestCase):
         # modifiers so the GLB carries the real cut openings. It
         # runs on built parts only, exactly like the displacement
         # apply - the human is never in D["parts"], so it is never
-        # a cut target. The pin now names both applies, in
-        # template order.
+        # a cut target. v1.20 adds the third deliberate apply: the
+        # clay subdivision in _subdivide_clay, also built parts
+        # only (sculpt strokes live on D["parts"], never the human),
+        # so sculpt workers have real vertices to move. The pin now
+        # names all three applies, in template order.
         template = blender_export._BUILD_TEMPLATE
         self.assertNotIn("modifier_move_to_index", template)
         self.assertNotIn("export_apply=False", template)
@@ -1229,6 +1232,7 @@ class LodTemplateTests(unittest.TestCase):
         self.assertEqual(
             applies,
             ["bpy.ops.object.modifier_apply(modifier=subdiv.name)",
+             "bpy.ops.object.modifier_apply(modifier=subdiv.name)",
              "bpy.ops.object.modifier_apply(modifier=mod.name)"])
 
 
@@ -1419,7 +1423,7 @@ class VersionTests(unittest.TestCase):
     def test_version_is_111_everywhere(self):
         from skullpt import __version__
 
-        self.assertEqual(__version__, "1.19")
+        self.assertEqual(__version__, "1.20")
         self.assertIn("v1.19", (ROOT / "README.md").read_text())
         self.assertIn("v1.19", (ROOT / "CHANGELOG.md").read_text())
         self.assertIn("v1.19", (ROOT / "DESIGN.md").read_text())

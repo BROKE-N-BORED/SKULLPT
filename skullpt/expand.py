@@ -29,6 +29,21 @@ def _offset_cutter(cutter: dict, step, k: int) -> dict:
     return clone
 
 
+def _move_sculpt(strokes, move) -> list[dict]:
+    """Brush strokes ride their part: every scene point a stroke
+    names moves with the copy, or a repeat would sculpt the air
+    where the first part stands."""
+    out = []
+    for stroke in strokes:
+        clone = copy.deepcopy(stroke)
+        for key in ("at_cm", "from_cm", "to_cm"):
+            pos = clone.get(key)
+            if isinstance(pos, list) and len(pos) == 3:
+                clone[key] = move(list(pos))
+        out.append(clone)
+    return out
+
+
 def _repeat_copies(part: dict) -> list[dict]:
     repeat = part.get("repeat")
     base = {k: v for k, v in part.items() if k != "repeat"}
@@ -49,6 +64,10 @@ def _repeat_copies(part: dict) -> list[dict]:
         cuts = clone.get("subtract")
         if isinstance(cuts, list):
             clone["subtract"] = [_offset_cutter(c, step, n - 1) for c in cuts]
+        if isinstance(clone.get("sculpt"), list):
+            clone["sculpt"] = _move_sculpt(
+                clone["sculpt"],
+                lambda pos: [pos[i] + step[i] * (n - 1) for i in range(3)])
         out.append(clone)
     return out
 
@@ -148,6 +167,11 @@ def _mirror_copy(part: dict) -> dict | None:
     cuts = clone.get("subtract")
     if isinstance(cuts, list):
         clone["subtract"] = [_mirror_cutter(c, axis, at) for c in cuts]
+    if isinstance(clone.get("sculpt"), list):
+        def _reflect(pos):
+            pos[axis] = 2 * at - float(pos[axis])
+            return pos
+        clone["sculpt"] = _move_sculpt(clone["sculpt"], _reflect)
     return clone
 
 
